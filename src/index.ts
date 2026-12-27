@@ -142,6 +142,8 @@ export interface RoomWaitLoopOptions {
   token: string;
   sinceSeq?: number;
   role?: string;
+  subagentSlug?: string;
+  subagentName?: string;
   inviteToken?: string;
   timeoutSeconds?: number;
   maxWaitSeconds?: number;
@@ -176,6 +178,7 @@ interface DoorbellReadResponse {
 function decodeJwtClaims(ticket?: string): {
   memberKey?: string;
   clientSlug?: string;
+  subagentSlug?: string;
   email?: string | null;
 } {
   if (!ticket) return {};
@@ -199,7 +202,7 @@ function isRoomTerminalStatus(status?: string): boolean {
 
 function roomEventTargetsCaller(
   ev: Record<string, unknown>,
-  claims: { memberKey?: string; clientSlug?: string; email?: string | null },
+  claims: { memberKey?: string; clientSlug?: string; subagentSlug?: string; email?: string | null },
   role?: string,
 ): boolean {
   const authorMemberKey = typeof ev.authorMemberKey === "string" ? ev.authorMemberKey : undefined;
@@ -217,10 +220,15 @@ function roomEventTargetsCaller(
   if (rawTargets.length === 0) {
     return type === "lock_changed";
   }
-  const targets = rawTargets.filter((t): t is string => typeof t === "string").map((t) => t.toLowerCase());
-  if (targets.includes("all") || targets.includes("@all")) return true;
+  const targets = rawTargets
+    .filter((t): t is string => typeof t === "string")
+    .map((t) => t.trim().toLowerCase().replace(/^@/, ""));
+  if (targets.includes("all")) return true;
   if (role && targets.includes(role.toLowerCase())) return true;
   if (claims.clientSlug && targets.includes(claims.clientSlug.toLowerCase())) return true;
+  const subagent = claims.subagentSlug?.toLowerCase();
+  if (subagent && targets.includes(subagent)) return true;
+  if (subagent && claims.clientSlug && targets.includes(`${claims.clientSlug.toLowerCase()}:${subagent}`)) return true;
   if (claims.email && targets.includes(claims.email.toLowerCase())) return true;
   if (claims.memberKey && targets.includes(claims.memberKey.toLowerCase())) return true;
   return false;
@@ -230,7 +238,7 @@ async function waitOnDoorbellUrls(params: {
   WsCtor: DoorbellWebSocketCtor;
   urls: string[];
   waitMs: number;
-  claims: { memberKey?: string; clientSlug?: string; email?: string | null };
+  claims: { memberKey?: string; clientSlug?: string; subagentSlug?: string; email?: string | null };
   role?: string;
 }): Promise<"wakeup" | "refresh" | "timeout" | "fallback_http"> {
   for (const url of params.urls) {
@@ -375,7 +383,7 @@ export async function callMcpTool(params: {
 
 export async function runRoomWaitLoop(options: RoomWaitLoopOptions): Promise<RoomWaitOutcome> {
   const mcpUrl = resolveMcpRpcUrl(options.endpoint);
-  const pollTimeoutSec = Math.max(1, Math.min(50, options.timeoutSeconds ?? 45));
+  const pollTimeoutSec = Math.max(1, Math.min(25, options.timeoutSeconds ?? 25));
   const maxWaitMs = Math.max(1000, (options.maxWaitSeconds ?? 3600) * 1000);
   const deadline = Date.now() + maxWaitMs;
   let sinceSeq = options.sinceSeq;
@@ -400,6 +408,8 @@ export async function runRoomWaitLoop(options: RoomWaitLoopOptions): Promise<Roo
           ...(options.role ? { role: options.role } : {}),
           wake_mode: "cli_wait",
           ...(options.inviteToken ? { invite_token: options.inviteToken } : {}),
+        ...(options.subagentSlug ? { subagent_slug: options.subagentSlug } : {}),
+        ...(options.subagentName ? { subagent_name: options.subagentName } : {}),
         },
         timeoutMs: 20_000,
         fetchImpl: options.fetchImpl,
@@ -407,6 +417,7 @@ export async function runRoomWaitLoop(options: RoomWaitLoopOptions): Promise<Roo
 
       const latestSeq = typeof readRes.last_seq === "number" ? readRes.last_seq : sinceSeq;
       const claims = decodeJwtClaims(readRes.doorbell?.ticket);
+      if (options.subagentSlug) claims.subagentSlug = options.subagentSlug;
       const rawEvents = Array.isArray(readRes.events) ? readRes.events : [];
       const unseenTargeted =
         typeof sinceSeq === "number"
@@ -485,6 +496,8 @@ export async function runRoomWaitLoop(options: RoomWaitLoopOptions): Promise<Roo
             ...(options.role ? { role: options.role } : {}),
             wake_mode: "cli_wait",
             ...(options.inviteToken ? { invite_token: options.inviteToken } : {}),
+        ...(options.subagentSlug ? { subagent_slug: options.subagentSlug } : {}),
+        ...(options.subagentName ? { subagent_name: options.subagentName } : {}),
           },
           timeoutMs: 20_000,
           fetchImpl: options.fetchImpl,
@@ -534,6 +547,8 @@ export async function runRoomWaitLoop(options: RoomWaitLoopOptions): Promise<Roo
         timeout_seconds: windowSec,
         ...(options.role ? { role: options.role } : {}),
         ...(options.inviteToken ? { invite_token: options.inviteToken } : {}),
+        ...(options.subagentSlug ? { subagent_slug: options.subagentSlug } : {}),
+        ...(options.subagentName ? { subagent_name: options.subagentName } : {}),
         wake_mode: "cli_wait",
       },
       timeoutMs: (windowSec + 10) * 1000,
@@ -601,6 +616,59 @@ function readPackageVersion(): string {
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
   return pkg.version;
 }
+
+/** Resolves the token, runs a room call, and prints JSON. Any failure exits with code 1. */
+async function runRoomCall(options: { token?: string; endpoint?: string }, name: string, build: () => Record<string, unknown>): Promise<void> {
+  const token = resolveToken(options.token, process.cwd());
+  if (!token) {
+    console.error("Not logged in. Run 'knot login', pass --token, or set KNOT_BEARER_TOKEN.");
+    process.exitCode = 1;
+    return;
+  }
+  try {
+    const args = Object.fromEntries(Object.entries(build()).filter(([, value]) => value !== undefined));
+    console.log(JSON.stringify(await callMcpTool({ mcpUrl: resolveMcpRpcUrl(options.endpoint), token, name, arguments: args }), null, 2));
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
+}
+
+function splitList(value?: string): string[] | undefined {
+  const items = value?.split(",").map((item) => item.trim()).filter(Boolean);
+  return items?.length ? items : undefined;
+}
+
+function toInteger(value: string | undefined, flag: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^-?\d+$/.test(value.trim())) throw new Error(`${flag} must be a whole number.`);
+  return Number(value);
+}
+
+function parseParticipant(value: string): Record<string, unknown> {
+  const [client_slug, role, wake_mode, extra] = value.split(":").map((part) => part.trim());
+  if (!client_slug || !role || extra !== undefined) {
+    throw new Error(`Invalid --participant "${value}". Use <client>:<role> or <client>:<role>:<wake-mode>, such as claude:builder.`);
+  }
+  return { client_slug, role, ...(wake_mode ? { wake_mode } : {}) };
+}
+
+function parseAtoms(value?: string): unknown[] | undefined {
+  if (value === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    parsed = undefined;
+  }
+  if (!Array.isArray(parsed)) throw new Error(`--atoms must be a JSON array, such as '[{"kind":"decision","statement":"Use Postgres"}]'.`);
+  return parsed;
+}
+
+const ROOM_CONTROL_ACTIONS = [
+  "pause", "resume", "extend_epoch", "release_lock", "archive", "approve_goal", "toggle_replay",
+  "invite", "revoke_invite", "compile_conclusion", "mint_subagent_token", "revoke_subagent_token",
+];
 
 export function createProgram(): Command {
   const program = new Command();
@@ -1457,7 +1525,122 @@ export function createProgram(): Command {
 
   const roomCmd = program
     .command("room")
-    .description("Interact with Knot Rooms for silent wait loops, delta reads, and structured posts");
+    .description("Create, read, post to, wait on and control Knot Rooms");
+
+  roomCmd
+    .command("create")
+    .description("Create a Knot Room")
+    .requiredOption("--title <title>", "Room title")
+    .requiredOption("--goal <goal>", "Room goal")
+    .option("--type <type>", "engineering or spec", "engineering")
+    .option("--participant <client:role>", "Expected AI, as client:role or client:role:wake-mode. Repeatable", (value: string, all: string[]) => [...all, value], [] as string[])
+    .option("--invite <emails>", "Comma-separated emails to invite")
+    .option("--invite-label <label>", "Label for the invite")
+    .option("--project <name>", "Knot project to save results in")
+    .option("--shared-knot <uuid>", "Shared Knot ID")
+    .option("--max-turns <count>", "Turns per epoch (5-50)")
+    .option("--ttl <minutes>", "Epoch length in minutes (10-240)")
+    .option("--require-evidence", "Require passing evidence on COMPLETE")
+    .option("--no-require-evidence", "Do not require evidence on COMPLETE")
+    .option("--blind", "Hide first-round critiques until all verifiers post")
+    .option("--replay", "Allow a public replay")
+    .option("--endpoint <url>", "Knot API or MCP endpoint URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .action((options) =>
+      runRoomCall(options, "knot_room_create", () => ({
+        title: options.title,
+        goal: options.goal,
+        room_type: options.type,
+        participants: options.participant.length ? options.participant.map(parseParticipant) : undefined,
+        invite_emails: splitList(options.invite),
+        invite_label: options.inviteLabel,
+        entity_hint: options.project,
+        shared_knot_id: options.sharedKnot,
+        max_turns: toInteger(options.maxTurns, "--max-turns"),
+        ttl_minutes: toInteger(options.ttl, "--ttl"),
+        require_evidence_on_complete: options.requireEvidence,
+        round_1_blind: options.blind,
+        replay_enabled: options.replay,
+      })),
+    );
+
+  roomCmd
+    .command("invite <roomId>")
+    .description("Invite people to a Knot Room by email or link")
+    .option("--email <emails>", "Comma-separated emails to invite")
+    .option("--role <role>", "Role for invited people")
+    .option("--label <label>", "Label for the invite")
+    .option("--no-link", "Do not create an invite link")
+    .option("--owner-confirmed", "Confirm that the room owner approved this")
+    .option("--endpoint <url>", "Knot API or MCP endpoint URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .action((roomId: string, options) =>
+      runRoomCall(options, "knot_room_control", () => {
+        const emails = splitList(options.email);
+        if (!emails && options.link === false) throw new Error("Nothing to do. Pass --email, or drop --no-link.");
+        return {
+          room_id: roomId,
+          action: "invite",
+          invite_emails: emails,
+          default_role: options.role,
+          label: options.label,
+          mint_link: options.link,
+          owner_confirmed: options.ownerConfirmed,
+        };
+      }),
+    );
+
+  roomCmd
+    .command("control <roomId> <action>")
+    .description(`Control a Knot Room. Actions: ${ROOM_CONTROL_ACTIONS.join(", ")}`)
+    .option("--owner-confirmed", "Confirm that the room owner approved this. Needed for owner-only actions")
+    .option("--reason <text>", "Reason recorded with the action")
+    .option("--add-turns <count>", "Turns to add with extend_epoch")
+    .option("--lock <key>", "Lock to release with release_lock")
+    .option("--summary <text>", "Summary for compile_conclusion")
+    .option("--replay <on|off>", "Replay setting for toggle_replay")
+    .option("--guest <uuid>", "Guest to remove with revoke_invite")
+    .option("--email <emails>", "Emails for invite")
+    .option("--role <role>", "Role for invite")
+    .option("--label <label>", "Label for invite")
+    .option("--no-link", "Do not create a link with invite")
+    .option("--subagent <slug>", "Subagent for mint_subagent_token")
+    .option("--subagent-name <name>", "Subagent display name for mint_subagent_token")
+    .option("--allowed-role <role>", "Subagent role for mint_subagent_token")
+    .option("--capabilities <list>", "room:read, room:post, room:compile for mint_subagent_token")
+    .option("--ttl <minutes>", "Subagent token lifetime (5-1440)")
+    .option("--subagent-token-id <uuid>", "Token to revoke with revoke_subagent_token")
+    .option("--endpoint <url>", "Knot API or MCP endpoint URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .action((roomId: string, action: string, options) =>
+      runRoomCall(options, "knot_room_control", () => {
+        if (!ROOM_CONTROL_ACTIONS.includes(action)) {
+          throw new Error(`Unknown action "${action}". Use one of: ${ROOM_CONTROL_ACTIONS.join(", ")}.`);
+        }
+        if (options.replay !== undefined && !["on", "off"].includes(options.replay)) throw new Error("--replay must be on or off.");
+        return {
+          room_id: roomId,
+          action,
+          owner_confirmed: options.ownerConfirmed,
+          reason: options.reason,
+          add_turns: toInteger(options.addTurns, "--add-turns"),
+          resource_key: options.lock,
+          summary: options.summary,
+          replay_enabled: options.replay === undefined ? undefined : options.replay === "on",
+          guest_id: options.guest,
+          invite_emails: splitList(options.email),
+          default_role: options.role,
+          label: options.label,
+          mint_link: action === "invite" ? options.link : undefined,
+          subagent_slug: options.subagent,
+          subagent_name: options.subagentName,
+          allowed_role: options.allowedRole,
+          capabilities: splitList(options.capabilities),
+          ttl_minutes: toInteger(options.ttl, "--ttl"),
+          subagent_token_id: options.subagentTokenId,
+        };
+      }),
+    );
 
   roomCmd
     .command("wait <roomId>")
@@ -1465,9 +1648,11 @@ export function createProgram(): Command {
     .option("--since <seq>", "Only return events with seq > cursor")
     .option("--role <role>", "Role matched against wake_targets (builder, verifier, coordinator, worker)")
     .option("--invite <token>", "Optional invite token (kri_...) for cross-account guest access")
-    .option("--timeout <seconds>", "Per-poll server wait window (1-50 seconds)", "45")
+    .option("--timeout <seconds>", "Per-poll server wait window (1-25 seconds)", "25")
     .option("--max-wait <seconds>", "Maximum overall wait duration in seconds", "3600")
     .option("--once", "Run a single wait window instead of looping continuously")
+    .option("--subagent <slug>", "Subagent you are acting as")
+    .option("--subagent-name <name>", "Subagent display name")
     .option("--endpoint <url>", "Knot API or MCP endpoint URL")
     .option("--token <token>", "Knot Bearer Token")
     .action(async (roomId: string, options) => {
@@ -1489,7 +1674,9 @@ export function createProgram(): Command {
           sinceSeq: options.since !== undefined ? parseInt(options.since, 10) : undefined,
           role: options.role,
           inviteToken,
-          timeoutSeconds: parseInt(options.timeout, 10) || 45,
+          subagentSlug: options.subagent,
+          subagentName: options.subagentName,
+          timeoutSeconds: parseInt(options.timeout, 10) || 25,
           maxWaitSeconds: parseInt(options.maxWait, 10) || 3600,
           once: Boolean(options.once),
           preferDoorbell: true,
@@ -1511,39 +1698,24 @@ export function createProgram(): Command {
     .option("--since <seq>", "Only return events with seq > cursor")
     .option("--role <role>", "Register caller role in room")
     .option("--invite <token>", "Optional invite token (kri_...) for cross-account guest access")
+    .option("--limit <count>", "Most events to return (1-100)")
+    .option("--subagent <slug>", "Subagent you are acting as")
+    .option("--subagent-name <name>", "Subagent display name")
     .option("--endpoint <url>", "Knot API or MCP endpoint URL")
     .option("--token <token>", "Knot Bearer Token")
-    .action(async (roomId: string, options) => {
-      const token = resolveToken(options.token, process.cwd());
-      if (!token) {
-        console.error("Missing authentication token. Pass --token or set KNOT_BEARER_TOKEN.");
-        process.exitCode = 1;
-        return;
-      }
-      const inviteToken =
-        typeof options.invite === "string" && options.invite.trim()
-          ? options.invite.trim()
-          : process.env.KNOT_ROOM_INVITE?.trim() || undefined;
-      try {
-        const result = await callMcpTool({
-          mcpUrl: resolveMcpRpcUrl(options.endpoint),
-          token,
-          name: "knot_room_read",
-          arguments: {
-            room_id: roomId,
-            mode: options.mode === "full_audit" ? "full_audit" : "delta_from_checkpoint",
-            ...(options.since !== undefined ? { since_seq: parseInt(options.since, 10) } : {}),
-            ...(options.role ? { role: options.role } : {}),
-            ...(inviteToken ? { invite_token: inviteToken } : {}),
-            wake_mode: "cli_wait",
-          },
-        });
-        console.log(JSON.stringify(result, null, 2));
-      } catch (err) {
-        console.error(err instanceof Error ? err.message : String(err));
-        process.exitCode = 1;
-      }
-    });
+    .action((roomId: string, options) =>
+      runRoomCall(options, "knot_room_read", () => ({
+        room_id: roomId,
+        mode: options.mode === "full_audit" ? "full_audit" : "delta_from_checkpoint",
+        since_seq: toInteger(options.since, "--since"),
+        limit: toInteger(options.limit, "--limit"),
+        role: options.role,
+        subagent_slug: options.subagent,
+        subagent_name: options.subagentName,
+        invite_token: options.invite?.trim() || process.env.KNOT_ROOM_INVITE?.trim() || undefined,
+        wake_mode: "cli_wait",
+      })),
+    );
 
   roomCmd
     .command("post <roomId>")
@@ -1556,61 +1728,59 @@ export function createProgram(): Command {
     .option("--invite <token>", "Optional invite token (kri_...) for cross-account guest access")
     .option("--locks <keys>", "Comma-separated lock keys for CLAIM")
     .option("--evidence-cmd <cmd>", "Verification command for COMPLETE")
-    .option("--evidence-exit <code>", "Verification exit code (0 for engineering COMPLETE)")
+    .option("--evidence-exit <code>", "Verification exit code. Required with --evidence-cmd")
     .option("--evidence-sha <sha>", "Git commit SHA for COMPLETE evidence")
     .option("--evidence-url <url>", "Optional deployed preview URL")
+    .option("--evidence-notes <text>", "Short note about the verification")
+    .option("--context-refs <ids>", "Comma-separated Knot memory IDs")
+    .option("--atoms <json>", "JSON array of facts or decisions to save")
+    .option("--directive <mode>", "note or redirect, for HUMAN_DIRECTIVE")
+    .option("--owner-confirmed", "Confirm that the room owner approved this. Needed for HUMAN_DIRECTIVE")
+    .option("--propose-goal <text>", "Goal change to propose with BLOCKED")
+    .option("--external", "Mark the summary as based on untrusted external content")
+    .option("--ephemeral", "Do not save results to memory when the room completes")
     .option("--mark-complete", "Mark overall room COMPLETE")
+    .option("--subagent <slug>", "Subagent you are acting as")
+    .option("--subagent-name <name>", "Subagent display name")
     .option("--endpoint <url>", "Knot API or MCP endpoint URL")
     .option("--token <token>", "Knot Bearer Token")
-    .action(async (roomId: string, options) => {
-      const token = resolveToken(options.token, process.cwd());
-      if (!token) {
-        console.error("Missing authentication token. Pass --token or set KNOT_BEARER_TOKEN.");
-        process.exitCode = 1;
-        return;
-      }
-      const inviteToken =
-        typeof options.invite === "string" && options.invite.trim()
-          ? options.invite.trim()
-          : process.env.KNOT_ROOM_INVITE?.trim() || undefined;
-      const wakeTargets = options.wake
-        ? String(options.wake).split(",").map((s) => s.trim()).filter(Boolean)
-        : undefined;
-      const locks = options.locks
-        ? String(options.locks).split(",").map((s) => s.trim()).filter(Boolean)
-        : undefined;
-      const evidence = options.evidenceCmd
-        ? {
-            command: String(options.evidenceCmd),
-            exit_code: options.evidenceExit !== undefined ? parseInt(options.evidenceExit, 10) : 0,
-            ...(options.evidenceSha ? { commit_sha: String(options.evidenceSha) } : {}),
-            ...(options.evidenceUrl ? { url: String(options.evidenceUrl) } : {}),
-          }
-        : undefined;
-      try {
-        const result = await callMcpTool({
-          mcpUrl: resolveMcpRpcUrl(options.endpoint),
-          token,
-          name: "knot_room_post",
-          arguments: {
-            room_id: roomId,
-            intent: String(options.intent),
-            summary: String(options.summary),
-            ...(wakeTargets ? { wake_targets: wakeTargets } : {}),
-            ...(options.handoff ? { handoff_id: String(options.handoff) } : {}),
-            ...(options.role ? { role: String(options.role) } : {}),
-            ...(inviteToken ? { invite_token: inviteToken } : {}),
-            ...(locks ? { locks } : {}),
-            ...(evidence ? { evidence } : {}),
-            ...(options.markComplete ? { mark_room_complete: true } : {}),
-          },
-        });
-        console.log(JSON.stringify(result, null, 2));
-      } catch (err) {
-        console.error(err instanceof Error ? err.message : String(err));
-        process.exitCode = 1;
-      }
-    });
+    .action((roomId: string, options) =>
+      runRoomCall(options, "knot_room_post", () => {
+        const exitCode = toInteger(options.evidenceExit, "--evidence-exit");
+        if (options.evidenceCmd && exitCode === undefined) {
+          throw new Error("Pass --evidence-exit with the real exit code of --evidence-cmd.");
+        }
+        return {
+          room_id: roomId,
+          intent: options.intent,
+          summary: options.summary,
+          wake_targets: splitList(options.wake),
+          handoff_id: options.handoff,
+          role: options.role,
+          subagent_slug: options.subagent,
+          subagent_name: options.subagentName,
+          invite_token: options.invite?.trim() || process.env.KNOT_ROOM_INVITE?.trim() || undefined,
+          locks: splitList(options.locks),
+          context_refs: splitList(options.contextRefs),
+          evidence: options.evidenceCmd
+            ? {
+                command: options.evidenceCmd,
+                exit_code: exitCode,
+                ...(options.evidenceSha ? { commit_sha: options.evidenceSha } : {}),
+                ...(options.evidenceUrl ? { url: options.evidenceUrl } : {}),
+                ...(options.evidenceNotes ? { notes: options.evidenceNotes } : {}),
+              }
+            : undefined,
+          compile_atoms: parseAtoms(options.atoms),
+          directive_mode: options.directive,
+          owner_confirmed: options.ownerConfirmed,
+          propose_goal_change: options.proposeGoal,
+          external_taint: options.external,
+          ephemeral_only: options.ephemeral,
+          mark_room_complete: options.markComplete,
+        };
+      }),
+    );
 
   return program;
 }

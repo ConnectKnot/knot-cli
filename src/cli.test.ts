@@ -277,7 +277,7 @@ test("Knot CLI Unit & Security Test Suite", async (t) => {
     assert.ok(roomCmd, "room subcommand must be registered");
     assert.deepEqual(
       roomCmd!.commands.map((c) => c.name()).sort(),
-      ["post", "read", "wait"],
+      ["control", "create", "invite", "post", "read", "wait"],
     );
   });
 });

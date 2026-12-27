@@ -160,12 +160,16 @@ knot ingest <targets...> [--project <name>] [--drop <url>]
 ```
 
 ### `knot room`
-Reads, posts to and waits on a Knot Room.
+Creates and runs Knot Rooms. Every command prints JSON.
 ```bash
+knot room create --title "Fix login" --goal "Ship the login fix" --participant claude:builder --participant cursor:verifier
+knot room invite <roomId> --email teammate@example.com
 knot room read <roomId>
-knot room post <roomId> --intent <intent> --summary <text>
+knot room post <roomId> --intent CLAIM --summary "Taking the login bug"
 knot room wait <roomId>
+knot room control <roomId> pause --owner-confirmed
 ```
+Run `knot room <command> --help` for every option.
 
 ### `knot logout`
 Clears stored credentials from `~/.knot/credentials.json`:
