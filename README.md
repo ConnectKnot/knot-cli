@@ -22,9 +22,6 @@ Or install directly from GitHub (releases / repository):
 ```bash
 # Direct from GitHub repository
 npm install -g github:ConnectKnot/knot-cli
-
-# Direct from GitHub Release tarball
-npm install -g https://github.com/ConnectKnot/knot-cli/releases/download/v0.1.1/knot-ai-cli-0.1.1.tgz
 ```
 
 ---
@@ -54,7 +51,7 @@ Configure this repository to use Knot for Turn-0 context continuity:
 ## Quickstart
 
 ### 1. Log in with Knot
-Authenticate with your Knot account via browser OAuth 2.0 PKCE. Credentials are encrypted and stored locally in `~/.knot/credentials.json`:
+Authenticate with your Knot account via browser OAuth 2.0 PKCE. Credentials are saved in `~/.knot/credentials.json`, readable only by your user account:
 ```bash
 knot login
 ```
@@ -78,8 +75,9 @@ knot doctor
 ### `knot login`
 Authenticates via browser-based OAuth 2.0 PKCE with Knot and saves credentials locally.
 ```bash
-knot login [--domain <domain>] [--port <port>] [--no-browser]
+knot login [--domain <domain>] [--port <port>] [--no-browser] [--developer]
 ```
+Add `--developer` to use `knot app`.
 
 ### `knot whoami`
 Displays your current Knot authentication status and checks connectivity to the Knot MCP gateway.
@@ -139,6 +137,34 @@ knot hook post-commit
 
 # Agent stop: captures completed turns and ratified invariants
 knot hook agent-stop
+```
+
+### `knot app`
+Creates and manages developer apps and API keys. Requires `knot login --developer`.
+```bash
+knot app create --name "My App" --write-env
+knot app list
+knot app rotate --product-id <id> --write-env
+```
+
+### `knot drop`
+Creates a limited-use upload link for adding files to Knot.
+```bash
+knot drop [--project <name>] [--max-uploads <count>] [--ttl <seconds>]
+```
+
+### `knot ingest`
+Adds files or URLs to Knot.
+```bash
+knot ingest <targets...> [--project <name>] [--drop <url>]
+```
+
+### `knot room`
+Reads, posts to and waits on a Knot Room.
+```bash
+knot room read <roomId>
+knot room post <roomId> --intent <intent> --summary <text>
+knot room wait <roomId>
 ```
 
 ### `knot logout`

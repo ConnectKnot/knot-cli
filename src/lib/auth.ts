@@ -175,6 +175,12 @@ export interface OAuthLoginOptions {
   port?: number;
   clientName?: string;
   openBrowserUrl?: boolean;
+  developer?: boolean;
+}
+
+export function loginScopes(developer = false): string {
+  const scopes = "knot:connect context:read active_state:read active_state:contribute context:contribute:project context:propose";
+  return developer ? `${scopes} knot:developer` : scopes;
 }
 
 export interface OAuthLoginResult {
@@ -192,7 +198,7 @@ export async function loginWithOAuth(options: OAuthLoginOptions = {}): Promise<O
   const registrationEndpoint = `https://${domain}/api/oauth/register`;
   const authorizeEndpoint = `https://${domain}/api/oauth/authorize`;
   const tokenEndpoint = `https://${domain}/api/oauth/token`;
-  const scopes = "knot:connect context:read active_state:read active_state:contribute context:contribute:project context:propose";
+  const scopes = loginScopes(options.developer);
 
   // 1. Dynamic client registration
   let clientId = "knot-cli-client";

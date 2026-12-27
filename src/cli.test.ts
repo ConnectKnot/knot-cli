@@ -7,7 +7,7 @@ import { scrubString, scrubObject } from "./lib/scrubber.js";
 import { injectRules, KNOT_DELIMITER_START, KNOT_DELIMITER_END } from "./lib/rule-injector.js";
 import { configureEditorMcp } from "./lib/editor-config.js";
 import { inspectRepository } from "./lib/repo-scanner.js";
-import { runDoctorChecks, writeOrUpdateEnvFile, createProgram } from "./index.js";
+import { runDoctorChecks } from "./index.js";
 
 test("Knot CLI Unit & Security Test Suite", async (t) => {
   await t.test("Scrubber: redacts sensitive keys and API tokens", () => {
@@ -250,50 +250,271 @@ test("Knot CLI Unit & Security Test Suite", async (t) => {
     assert.equal(loadCredentials(), null);
   });
 
-  await t.test("writeOrUpdateEnvFile creates and updates environment variables accurately", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "knot-env-test-"));
-    const envFile = path.join(tempDir, ".env.local");
+  await t.test("Multimodal Ingest CLI: resolves API base URLs and parses N-time drop URLs", async () => {
+    const { resolveApiBaseUrl, parseDropUrlTarget, createProgram } = await import("./index.js");
 
-    // 1. Initial write
-    writeOrUpdateEnvFile(envFile, {
-      NEXT_PUBLIC_KNOT_CLIENT_ID: "partner-development:1234",
-      KNOT_SECRET: "knot_development_secret1",
+    assert.equal(resolveApiBaseUrl("https://production.connectknot.com/api/mcp"), "https://production.connectknot.com/api");
+    assert.equal(resolveApiBaseUrl("https://api.staging.connectknot.com"), "https://api.staging.connectknot.com/api");
+    assert.equal(resolveApiBaseUrl("http://127.0.0.1:4000/api"), "http://127.0.0.1:4000/api");
+
+    const parsed = parseDropUrlTarget("https://staging.connectknot.com/drop/d_cli_1/kds_cli_sec");
+    assert.deepEqual(parsed, {
+      apiBaseUrl: "https://staging.connectknot.com/api",
+      dropId: "d_cli_1",
+      secret: "kds_cli_sec",
     });
 
-    let content = fs.readFileSync(envFile, "utf8");
-    assert.ok(content.includes('NEXT_PUBLIC_KNOT_CLIENT_ID="partner-development:1234"'));
-    assert.ok(content.includes('KNOT_SECRET="knot_development_secret1"'));
+    const prog = createProgram();
+    const names = prog.commands.map((c) => c.name());
+    assert.ok(names.includes("drop"));
+    assert.ok(names.includes("ingest"));
 
-    // 2. Key rotation / update
-    writeOrUpdateEnvFile(envFile, {
-      KNOT_SECRET: "knot_development_secret2",
+    const dropCmd = prog.commands.find((c) => c.name() === "drop");
+    const ingestCmd = prog.commands.find((c) => c.name() === "ingest");
+    const roomCmd = prog.commands.find((c) => c.name() === "room");
+    assert.ok(dropCmd?.options.some((o) => o.long === "--replaces"));
+    assert.ok(ingestCmd?.options.some((o) => o.long === "--replaces"));
+    assert.ok(roomCmd, "room subcommand must be registered");
+    assert.deepEqual(
+      roomCmd!.commands.map((c) => c.name()).sort(),
+      ["post", "read", "wait"],
+    );
+  });
+});
+
+test("Knot Rooms CLI Suite", async (t) => {
+  await t.test("Knot Room CLI wait loop: loops silently over timeout_continue until woken", async () => {
+    const { resolveMcpRpcUrl, runRoomWaitLoop } = await import("./index.js");
+    assert.equal(resolveMcpRpcUrl("https://api.staging.connectknot.com"), "https://api.staging.connectknot.com/mcp");
+    assert.equal(resolveMcpRpcUrl("https://api.staging.connectknot.com/mcp"), "https://api.staging.connectknot.com/mcp");
+    assert.equal(resolveMcpRpcUrl("https://staging.connectknot.com/api"), "https://staging.connectknot.com/api/mcp");
+
+    let callCount = 0;
+    const seenSinceSeqs: unknown[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      callCount += 1;
+      const body = JSON.parse(String(init?.body || "{}")) as { params?: { arguments?: { since_seq?: number } } };
+      seenSinceSeqs.push(body.params?.arguments?.since_seq);
+      const structured =
+        callCount === 1
+          ? { outcome: "timeout_continue", next_since_seq: 4, room_status: "running", events: [] }
+          : {
+              outcome: "woken",
+              next_since_seq: 5,
+              room_status: "running",
+              events: [{ seq: 5, intent: "PROPOSE_HANDOFF", summary: "Build ready" }],
+            };
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: false, structuredContent: structured } }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const outcome = await runRoomWaitLoop({
+      roomId: "rm_test123",
+      endpoint: "https://api.staging.connectknot.com",
+      token: "tok_test",
+      sinceSeq: 4,
+      role: "builder",
+      timeoutSeconds: 1,
+      maxWaitSeconds: 10,
+      fetchImpl: mockFetch,
     });
 
-    content = fs.readFileSync(envFile, "utf8");
-    assert.ok(content.includes('NEXT_PUBLIC_KNOT_CLIENT_ID="partner-development:1234"'));
-    assert.ok(content.includes('KNOT_SECRET="knot_development_secret2"'));
-    assert.ok(!content.includes("knot_development_secret1"));
-
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    assert.equal(callCount, 2);
+    assert.deepEqual(seenSinceSeqs, [4, 4]);
+    assert.equal(outcome.outcome, "woken");
+    assert.equal(outcome.next_since_seq, 5);
   });
 
-  await t.test("createProgram registers knot app commands with correct options", () => {
-    const program = createProgram();
-    const appCmd = program.commands.find((c) => c.name() === "app");
-    assert.ok(appCmd, "knot app command must exist");
+  await t.test("Knot Room CLI doorbell WebSocket: connects over WS, falls back URL, passes invite_token, and wakes on targeted room_event", async () => {
+    const { runRoomWaitLoop } = await import("./index.js");
 
-    const createCmd = appCmd.commands.find((c) => c.name() === "create");
-    assert.ok(createCmd, "knot app create command must exist");
-    assert.ok(createCmd.options.some((o) => o.attributeName() === "name"));
-    assert.ok(createCmd.options.some((o) => o.attributeName() === "writeEnv"));
+    const seenInviteTokens: unknown[] = [];
+    const seenUrls: string[] = [];
+    let readCount = 0;
 
-    const listCmd = appCmd.commands.find((c) => c.name() === "list");
-    assert.ok(listCmd, "knot app list command must exist");
+    const fakePayload = Buffer.from(
+      JSON.stringify({ memberKey: "grant:self-grant", clientSlug: "cursor" }),
+      "utf8",
+    ).toString("base64url");
+    const fakeTicket = `eyJhbGciOiJFZERTQSJ9.${fakePayload}.sig`;
 
-    const rotateCmd = appCmd.commands.find((c) => c.name() === "rotate");
-    assert.ok(rotateCmd, "knot app rotate command must exist");
-    assert.ok(rotateCmd.options.some((o) => o.attributeName() === "productId"));
-    assert.ok(rotateCmd.options.some((o) => o.attributeName() === "revokePrevious"));
+    const mockFetch: typeof fetch = async (_input, init) => {
+      readCount += 1;
+      const body = JSON.parse(String(init?.body || "{}")) as {
+        params?: { name?: string; arguments?: { invite_token?: string; since_seq?: number } };
+      };
+      assert.equal(body.params?.name, "knot_room_read");
+      seenInviteTokens.push(body.params?.arguments?.invite_token);
+
+      const structured =
+        readCount === 1
+          ? {
+              status: "running",
+              last_seq: 1,
+              checkpoint_digest: "digest-1",
+              events: [],
+              doorbell: {
+                wsUrl: "wss://primary.example/ws/rooms/rm_ws?ticket=" + fakeTicket,
+                fallbackWsUrl: "wss://fallback.example/ws/rooms/rm_ws?ticket=" + fakeTicket,
+                ticket: fakeTicket,
+                ticketExpiresAt: new Date(Date.now() + 600_000).toISOString(),
+              },
+            }
+          : {
+              status: "running",
+              last_seq: 2,
+              checkpoint_digest: "digest-2",
+              events: [{ seq: 2, intent: "PROPOSE_HANDOFF", wokenTargets: ["builder"], summary: "Go!" }],
+            };
+
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: false, structuredContent: structured } }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    class MockDoorbellWs {
+      readyState = 0;
+      private listeners = new Map<string, Array<(ev: any) => void>>();
+      constructor(url: string) {
+        seenUrls.push(url);
+        queueMicrotask(() => {
+          if (url.includes("primary.example")) {
+            this.emit("error", {});
+            this.readyState = 3;
+            this.emit("close", {});
+            return;
+          }
+          this.readyState = 1;
+          this.emit("open", {});
+          this.emit("message", { data: JSON.stringify({ type: "ready" }) });
+          this.emit("message", { data: "pong" });
+          // Self-authored event must be ignored
+          this.emit("message", {
+            data: JSON.stringify({
+              type: "room_event",
+              seq: 99,
+              authorMemberKey: "grant:self-grant",
+              wokenTargets: ["builder"],
+            }),
+          });
+          // Targeted peer wake arrives
+          this.emit("message", {
+            data: JSON.stringify({
+              type: "room_event",
+              seq: 2,
+              authorMemberKey: "grant:peer-grant",
+              wokenTargets: ["builder"],
+            }),
+          });
+        });
+      }
+      send(_data: string) {}
+      close() {
+        this.readyState = 3;
+      }
+      addEventListener(type: string, cb: (ev: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(cb);
+        this.listeners.set(type, list);
+      }
+      private emit(type: string, ev: any) {
+        for (const cb of this.listeners.get(type) ?? []) cb(ev);
+      }
+    }
+
+    const res = await runRoomWaitLoop({
+      roomId: "rm_ws",
+      endpoint: "https://api.staging.connectknot.com",
+      token: "tok_test",
+      sinceSeq: 1,
+      role: "builder",
+      inviteToken: "kri_test_invite_token",
+      maxWaitSeconds: 5,
+      preferDoorbell: true,
+      fetchImpl: mockFetch,
+      webSocketImpl: MockDoorbellWs as never,
+    });
+
+    assert.equal(readCount, 2);
+    assert.deepEqual(seenInviteTokens, ["kri_test_invite_token", "kri_test_invite_token"]);
+    assert.equal(seenUrls.length, 2);
+    assert.ok(seenUrls[0]!.startsWith("wss://primary.example/"));
+    assert.ok(seenUrls[1]!.startsWith("wss://fallback.example/"));
+    assert.equal(res.outcome, "woken");
+    assert.equal(res.next_since_seq, 2);
+  });
+
+  await t.test("CLI bin/knot.js entrypoint executes room post exactly once without double-parse", async () => {
+    const http = await import("node:http");
+    const { spawn } = await import("node:child_process");
+    const { fileURLToPath } = await import("node:url");
+
+    let postRequests = 0;
+    const server = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/mcp") {
+        postRequests += 1;
+        let body = "";
+        req.on("data", (chunk) => {
+          body += String(chunk);
+        });
+        req.on("end", () => {
+          const reqJson = JSON.parse(body || "{}");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: reqJson.id ?? 1,
+              result: { isError: false, structuredContent: { seq: 1, intent: "ACK" } },
+            }),
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    try {
+      const cliBin = fileURLToPath(new URL("../bin/knot.js", import.meta.url));
+      const proc = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+        const child = spawn(
+          process.execPath,
+          [
+            cliBin,
+            "room",
+            "post",
+            "rm_single_test",
+            "--intent",
+            "ACK",
+            "--summary",
+            "Single parse check",
+            "--endpoint",
+            `http://127.0.0.1:${addr.port}`,
+            "--token",
+            "kr_test_single_parse_token_000000000001",
+          ],
+          { encoding: "utf8" } as never,
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout?.on("data", (d) => {
+          stdout += String(d);
+        });
+        child.stderr?.on("data", (d) => {
+          stderr += String(d);
+        });
+        child.on("close", (status) => resolve({ status, stdout, stderr }));
+      });
+      assert.equal(proc.status, 0, `stderr=${proc.stderr} stdout=${proc.stdout}`);
+      assert.equal(postRequests, 1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

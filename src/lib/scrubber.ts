@@ -15,9 +15,9 @@ const SECRET_KEY_PATTERNS = [
 ];
 
 const SECRET_VALUE_PATTERNS = [
-  /sk_live_[0-9a-zA-Z]{24,}/,       // Stripe live key
-  /sk_test_[0-9a-zA-Z]{24,}/,       // Stripe test key
-  /AKIA[0-9A-Z]{16}/,               // AWS Access Key ID
+  /sk_live_[0-9a-zA-Z_]{24,}/,       // Stripe live key
+  /sk_test_[0-9a-zA-Z_]{24,}/,       // Stripe test key
+  /AKIA[0-9A-Z]{16}/,                // AWS Access Key ID
   /ghp_[0-9a-zA-Z]{36}/,            // GitHub Personal Access Token
   /ey[A-Za-z0-9-_=]+\.[A-Za-z0-9-_=]+\.?[A-Za-z0-9-_.+/=]*/, // JWT / Bearer
   /AIza[0-9A-Za-z-_]{35}/,          // Google API Key
