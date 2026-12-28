@@ -1,7 +1,9 @@
 import { Command } from "commander";
 import { execSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { inspectRepository } from "./lib/repo-scanner.js";
 import { injectRules } from "./lib/rule-injector.js";
 import { configureEditorMcp } from "./lib/editor-config.js";
@@ -38,41 +40,28 @@ export function resolveToken(explicitToken?: string, rootDir?: string): string |
   return undefined;
 }
 
-async function fetchRemoteInvariants(endpoint: string, token: string, query: string): Promise<string[]> {
-  try {
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: Date.now(),
-        method: "tools/call",
-        params: {
-          name: "get_relevant_context",
-          arguments: { query, max_items: 8 },
-        },
-      }),
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) return [];
-    const payload = (await res.json()) as {
-      result?: { content?: Array<{ type?: string; text?: string }> };
-    };
-    const textBlock = payload.result?.content?.find((c) => c.type === "text")?.text;
-    if (!textBlock) return [];
-    const parsed = JSON.parse(textBlock) as {
-      items?: Array<{ kind?: string; statement?: string }>;
-    };
-    if (!Array.isArray(parsed.items)) return [];
-    return parsed.items
-      .filter((item) => typeof item.statement === "string" && item.statement.trim().length > 0)
-      .map((item) => `[${(item.kind || "fact").toUpperCase()}] ${item.statement!.trim()}`);
-  } catch {
-    return [];
-  }
+const RULE_KINDS = ["constraint", "decision", "goal", "project_state"];
+
+/** Reads up to 8 current rules for this project. Throws when Knot can't be read, so callers keep the file they have. */
+async function fetchRemoteInvariants(endpoint: string, token: string, project: string): Promise<string[]> {
+  const result = (await callMcpTool({
+    mcpUrl: resolveMcpRpcUrl(endpoint),
+    token,
+    name: "get_relevant_context",
+    arguments: { entity_hint: project },
+    timeoutMs: 10_000,
+  })) as { items?: Array<{ kind?: string; statement?: string }> };
+  return (result.items ?? [])
+    .filter((item) => RULE_KINDS.includes(item.kind ?? "") && item.statement?.trim())
+    .slice(0, 8)
+    .map((item) => `[${item.kind!.toUpperCase()}] ${item.statement!.trim().split("\n")[0]}`);
+}
+
+/** Turns an edited line such as "[CONSTRAINT] Never push to main" back into the item to save. */
+function toEditedItem(line: string): SaveItem {
+  const match = /^\[([A-Z_]+)\]\s+(.+)$/s.exec(line);
+  const kind = match?.[1]!.toLowerCase();
+  return kind && RULE_KINDS.includes(kind) ? { kind, statement: match![2]! } : { kind: "decision", statement: line };
 }
 
 export function runDoctorChecks(rootDir: string) {
@@ -101,13 +90,544 @@ export function runDoctorChecks(rootDir: string) {
   };
 }
 
+export function resolveApiBaseUrl(rawUrl?: string): string {
+  const fallback = "https://production.connectknot.com/api";
+  const candidate = (rawUrl || process.env.KNOT_API_URL || fallback).trim().replace(/\/+$/, "");
+  if (candidate.endsWith("/api/mcp")) {
+    return candidate.slice(0, -"/mcp".length);
+  }
+  if (candidate.endsWith("/mcp")) {
+    return `${candidate.slice(0, -"/mcp".length)}/api`;
+  }
+  return candidate.endsWith("/api") ? candidate : `${candidate}/api`;
+}
+
+export function resolveMcpRpcUrl(rawUrl?: string): string {
+  const candidate = (rawUrl || process.env.KNOT_MCP_URL || process.env.KNOT_API_URL || "https://api.connectknot.com/mcp")
+    .trim()
+    .replace(/\/+$/, "");
+  if (candidate.endsWith("/api/mcp") || candidate.endsWith("/mcp")) {
+    return candidate;
+  }
+  if (candidate.endsWith("/api")) {
+    return `${candidate}/mcp`;
+  }
+  return `${candidate}/mcp`;
+}
+
+export interface DoorbellSocketLike {
+  readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: "open" | "message" | "error" | "close", listener: (ev: any) => void): void;
+}
+
+export type DoorbellWebSocketCtor = new (url: string) => DoorbellSocketLike;
+
+export interface RoomWaitLoopOptions {
+  roomId: string;
+  endpoint?: string;
+  token: string;
+  sinceSeq?: number;
+  role?: string;
+  subagentSlug?: string;
+  subagentName?: string;
+  inviteToken?: string;
+  timeoutSeconds?: number;
+  maxWaitSeconds?: number;
+  once?: boolean;
+  preferDoorbell?: boolean;
+  fetchImpl?: typeof fetch;
+  webSocketImpl?: DoorbellWebSocketCtor;
+}
+
+export interface RoomWaitOutcome {
+  outcome: "woken" | "timeout_continue" | "epoch_stopped" | "max_wait_reached";
+  next_since_seq?: number;
+  room_status?: string;
+  lock_notice?: string;
+  checkpoint_digest?: string;
+  events?: Array<Record<string, unknown>>;
+}
+
+interface DoorbellReadResponse {
+  status?: string;
+  last_seq?: number;
+  checkpoint_digest?: string;
+  events?: Array<Record<string, unknown>>;
+  doorbell?: {
+    wsUrl?: string;
+    fallbackWsUrl?: string;
+    ticket?: string;
+    ticketExpiresAt?: string;
+  } | null;
+}
+
+function decodeJwtClaims(ticket?: string): {
+  memberKey?: string;
+  clientSlug?: string;
+  subagentSlug?: string;
+  email?: string | null;
+} {
+  if (!ticket) return {};
+  try {
+    const seg = ticket.split(".")[1];
+    if (!seg) return {};
+    return JSON.parse(Buffer.from(seg, "base64url").toString("utf8")) as {
+      memberKey?: string;
+      clientSlug?: string;
+      email?: string | null;
+    };
+  } catch {
+    return {};
+  }
+}
+
+function isRoomTerminalStatus(status?: string): boolean {
+  if (!status) return false;
+  return status.startsWith("paused_") || status === "completed" || status === "archived";
+}
+
+function roomEventTargetsCaller(
+  ev: Record<string, unknown>,
+  claims: { memberKey?: string; clientSlug?: string; subagentSlug?: string; email?: string | null },
+  role?: string,
+): boolean {
+  const authorMemberKey = typeof ev.authorMemberKey === "string" ? ev.authorMemberKey : undefined;
+  if (claims.memberKey && authorMemberKey && authorMemberKey === claims.memberKey) {
+    return false;
+  }
+  const type = typeof ev.type === "string" ? ev.type : undefined;
+  if (type === "room_state" && isRoomTerminalStatus(typeof ev.status === "string" ? ev.status : undefined)) {
+    return true;
+  }
+  if (ev.intent === "HUMAN_DIRECTIVE" && ev.directiveMode === "redirect") {
+    return true;
+  }
+  const rawTargets = Array.isArray(ev.wokenTargets) ? ev.wokenTargets : [];
+  if (rawTargets.length === 0) {
+    return type === "lock_changed";
+  }
+  const targets = rawTargets
+    .filter((t): t is string => typeof t === "string")
+    .map((t) => t.trim().toLowerCase().replace(/^@/, ""));
+  if (targets.includes("all")) return true;
+  if (role && targets.includes(role.toLowerCase())) return true;
+  if (claims.clientSlug && targets.includes(claims.clientSlug.toLowerCase())) return true;
+  const subagent = claims.subagentSlug?.toLowerCase();
+  if (subagent && targets.includes(subagent)) return true;
+  if (subagent && claims.clientSlug && targets.includes(`${claims.clientSlug.toLowerCase()}:${subagent}`)) return true;
+  if (claims.email && targets.includes(claims.email.toLowerCase())) return true;
+  if (claims.memberKey && targets.includes(claims.memberKey.toLowerCase())) return true;
+  return false;
+}
+
+async function waitOnDoorbellUrls(params: {
+  WsCtor: DoorbellWebSocketCtor;
+  urls: string[];
+  waitMs: number;
+  claims: { memberKey?: string; clientSlug?: string; subagentSlug?: string; email?: string | null };
+  role?: string;
+}): Promise<"wakeup" | "refresh" | "timeout" | "fallback_http"> {
+  for (const url of params.urls) {
+    if (!url) continue;
+    const attemptOutcome = await new Promise<"wakeup" | "refresh" | "timeout" | "try_next">((resolve) => {
+      let settled = false;
+      let opened = false;
+      let ws: DoorbellSocketLike;
+      try {
+        ws = new params.WsCtor(url);
+      } catch {
+        resolve("try_next");
+        return;
+      }
+
+      const pingTimer = setInterval(() => {
+        try {
+          if (ws.readyState === 1) {
+            ws.send("ping");
+          }
+        } catch {
+          // Ignore send errors; close/error handler resolves cleanly
+        }
+      }, 25_000);
+      (pingTimer as { unref?: () => void }).unref?.();
+
+      const maxTimer = setTimeout(() => {
+        finish("timeout");
+      }, Math.max(250, params.waitMs));
+      (maxTimer as { unref?: () => void }).unref?.();
+
+      const finish = (result: "wakeup" | "refresh" | "timeout" | "try_next") => {
+        if (settled) return;
+        settled = true;
+        clearInterval(pingTimer);
+        clearTimeout(maxTimer);
+        try {
+          ws.close(1000, "done");
+        } catch {
+          // Ignore close errors
+        }
+        resolve(result);
+      };
+
+      ws.addEventListener("open", () => {
+        opened = true;
+      });
+
+      ws.addEventListener("message", (event) => {
+        const raw = typeof event?.data === "string" ? event.data : String(event?.data ?? "");
+        if (!raw || raw === "pong") return;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const msgType = typeof parsed.type === "string" ? parsed.type : "";
+        if (msgType === "ready") {
+          opened = true;
+          return;
+        }
+        if (msgType === "presence") return;
+        if (
+          msgType === "room_event" ||
+          msgType === "room_state" ||
+          msgType === "lock_changed"
+        ) {
+          if (roomEventTargetsCaller(parsed, params.claims, params.role)) {
+            finish("wakeup");
+          }
+        }
+      });
+
+      ws.addEventListener("error", () => {
+        finish(opened ? "refresh" : "try_next");
+      });
+
+      ws.addEventListener("close", () => {
+        finish(opened ? "refresh" : "try_next");
+      });
+    });
+
+    if (attemptOutcome !== "try_next") {
+      return attemptOutcome;
+    }
+  }
+  return "fallback_http";
+}
+
+export async function callMcpTool(params: {
+  mcpUrl: string;
+  token: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<Record<string, unknown>> {
+  const fn = params.fetchImpl ?? fetch;
+  const res = await fn(params.mcpUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.token}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: Date.now(),
+      method: "tools/call",
+      params: { name: params.name, arguments: params.arguments },
+    }),
+    signal: AbortSignal.timeout(params.timeoutMs ?? 60_000),
+  });
+  const body = (await res.json()) as {
+    result?: {
+      isError?: boolean;
+      structuredContent?: Record<string, unknown>;
+      content?: Array<{ text?: string }>;
+    };
+    error?: { code?: number; message?: string };
+  };
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${body?.error?.message || "MCP call failed"}`);
+  }
+  if (body.error) {
+    throw new Error(body.error.message || `JSON-RPC error ${body.error.code}`);
+  }
+  const structured = body.result?.structuredContent;
+  if (body.result?.isError) {
+    const errText =
+      (structured && typeof structured.message === "string" && structured.message) ||
+      body.result.content?.[0]?.text ||
+      "Tool refused request";
+    const err = new Error(errText) as Error & { structured?: Record<string, unknown> };
+    err.structured = structured;
+    throw err;
+  }
+  if (structured) return structured;
+  const txt = body.result?.content?.[0]?.text;
+  return txt ? (JSON.parse(txt) as Record<string, unknown>) : {};
+}
+
+interface SaveItem {
+  kind: string;
+  statement: string;
+  subject_key?: string;
+}
+
+interface SaveCounts {
+  saved: number;
+  waiting: number;
+  unclear: number;
+  errors: string[];
+}
+
+/** Saves items to one Knot project and counts what happened to each. Throws when Knot refuses the call. */
+async function saveToProject(options: { endpoint: string; token: string }, project: string, items: SaveItem[]): Promise<SaveCounts> {
+  const sent = items.map((item) => ({ ...item, statement: item.statement.slice(0, 16_000), confidence: "high" }));
+  const result = (await callMcpTool({
+    mcpUrl: resolveMcpRpcUrl(options.endpoint),
+    token: options.token,
+    name: "batch_propose_context",
+    // A new key each run: a key made from the content would replay an old save when a file is changed back.
+    arguments: { idempotency_key: `cli:${randomUUID()}`, on_conflict: "replace_own", projects: [{ name: project, items: sent }] },
+  })) as { projects?: Array<{ items?: Array<{ status?: string; error_message?: string }> }> };
+  const outcomes = (result.projects ?? []).flatMap((entry) => entry.items ?? []);
+  if (outcomes.length !== sent.length) throw new Error("Knot did not confirm every item.");
+  const counts: SaveCounts = { saved: 0, waiting: 0, unclear: 0, errors: [] };
+  for (const { status, error_message } of outcomes) {
+    if (status === "approved") counts.saved++;
+    else if (status?.startsWith("pending")) counts.waiting++;
+    else if (status === "needs_clarification") counts.unclear++;
+    else counts.errors.push(error_message ?? `Knot returned "${status}".`);
+  }
+  return counts;
+}
+
+/** Prints the counts, and exits with code 1 when anything was not saved. */
+function reportSave({ saved, waiting, unclear, errors }: SaveCounts): void {
+  if (saved) console.log(`  ✔ Saved ${saved} to Knot.`);
+  if (waiting) console.log(`  ⚠ ${waiting} waiting for your review in Knot.`);
+  if (unclear) console.log(`  ⚠ ${unclear} not saved. They conflict with what Knot already has. Ask a connected AI to resolve them.`);
+  for (const message of errors) console.error(`  ✖ 1 not saved: ${message}`);
+  if (unclear || errors.length) process.exitCode = 1;
+}
+
+export async function runRoomWaitLoop(options: RoomWaitLoopOptions): Promise<RoomWaitOutcome> {
+  const mcpUrl = resolveMcpRpcUrl(options.endpoint);
+  const pollTimeoutSec = Math.max(1, Math.min(25, options.timeoutSeconds ?? 25));
+  const maxWaitMs = Math.max(1000, (options.maxWaitSeconds ?? 3600) * 1000);
+  const deadline = Date.now() + maxWaitMs;
+  let sinceSeq = options.sinceSeq;
+
+  const WsCtor =
+    options.webSocketImpl ??
+    ((globalThis as unknown as { WebSocket?: DoorbellWebSocketCtor }).WebSocket);
+  const tryDoorbell =
+    typeof WsCtor === "function" &&
+    (options.preferDoorbell === true || !options.fetchImpl || Boolean(options.webSocketImpl));
+
+  if (tryDoorbell && WsCtor) {
+    while (true) {
+      const readRes = (await callMcpTool({
+        mcpUrl,
+        token: options.token,
+        name: "knot_room_read",
+        arguments: {
+          room_id: options.roomId,
+          mode: "delta_from_checkpoint",
+          ...(typeof sinceSeq === "number" ? { since_seq: sinceSeq } : {}),
+          ...(options.role ? { role: options.role } : {}),
+          wake_mode: "cli_wait",
+          ...(options.inviteToken ? { invite_token: options.inviteToken } : {}),
+        ...(options.subagentSlug ? { subagent_slug: options.subagentSlug } : {}),
+        ...(options.subagentName ? { subagent_name: options.subagentName } : {}),
+        },
+        timeoutMs: 20_000,
+        fetchImpl: options.fetchImpl,
+      })) as DoorbellReadResponse;
+
+      const latestSeq = typeof readRes.last_seq === "number" ? readRes.last_seq : sinceSeq;
+      const claims = decodeJwtClaims(readRes.doorbell?.ticket);
+      if (options.subagentSlug) claims.subagentSlug = options.subagentSlug;
+      const rawEvents = Array.isArray(readRes.events) ? readRes.events : [];
+      const unseenTargeted =
+        typeof sinceSeq === "number"
+          ? rawEvents.filter(
+              (ev) =>
+                Number(ev.seq) > sinceSeq! &&
+                roomEventTargetsCaller(ev, claims, options.role),
+            )
+          : [];
+
+      if (isRoomTerminalStatus(readRes.status)) {
+        return {
+          outcome: "epoch_stopped",
+          next_since_seq: latestSeq,
+          room_status: readRes.status,
+          checkpoint_digest: readRes.checkpoint_digest,
+          events: rawEvents,
+        };
+      }
+      if (unseenTargeted.length > 0) {
+        return {
+          outcome: "woken",
+          next_since_seq: latestSeq,
+          room_status: readRes.status,
+          checkpoint_digest: readRes.checkpoint_digest,
+          events: rawEvents,
+        };
+      }
+      sinceSeq = latestSeq;
+
+      const doorbell = readRes.doorbell;
+      if (!doorbell?.wsUrl && !doorbell?.fallbackWsUrl) {
+        break;
+      }
+
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return {
+          outcome: "max_wait_reached",
+          next_since_seq: sinceSeq,
+          room_status: readRes.status,
+          checkpoint_digest: readRes.checkpoint_digest,
+          events: [],
+        };
+      }
+
+      const ticketExpMs = doorbell.ticketExpiresAt
+        ? Math.max(5_000, Date.parse(doorbell.ticketExpiresAt) - Date.now() - 60_000)
+        : 13 * 60_000;
+      const singleWindowMs = options.once ? pollTimeoutSec * 1000 : remainingMs;
+      const waitMs = Math.min(remainingMs, ticketExpMs, singleWindowMs);
+
+      const wsOutcome = await waitOnDoorbellUrls({
+        WsCtor,
+        urls: Array.from(
+          new Set([doorbell.wsUrl ?? "", doorbell.fallbackWsUrl ?? ""].filter(Boolean)),
+        ),
+        waitMs,
+        claims,
+        role: options.role,
+      });
+
+      if (wsOutcome === "fallback_http") {
+        break;
+      }
+
+      if (wsOutcome === "wakeup") {
+        const delta = (await callMcpTool({
+          mcpUrl,
+          token: options.token,
+          name: "knot_room_read",
+          arguments: {
+            room_id: options.roomId,
+            mode: "delta_from_checkpoint",
+            ...(typeof sinceSeq === "number" ? { since_seq: sinceSeq } : {}),
+            ...(options.role ? { role: options.role } : {}),
+            wake_mode: "cli_wait",
+            ...(options.inviteToken ? { invite_token: options.inviteToken } : {}),
+        ...(options.subagentSlug ? { subagent_slug: options.subagentSlug } : {}),
+        ...(options.subagentName ? { subagent_name: options.subagentName } : {}),
+          },
+          timeoutMs: 20_000,
+          fetchImpl: options.fetchImpl,
+        })) as DoorbellReadResponse;
+        const deltaSeq = typeof delta.last_seq === "number" ? delta.last_seq : sinceSeq;
+        return {
+          outcome: isRoomTerminalStatus(delta.status) ? "epoch_stopped" : "woken",
+          next_since_seq: deltaSeq,
+          room_status: delta.status,
+          checkpoint_digest: delta.checkpoint_digest,
+          events: Array.isArray(delta.events) ? delta.events : [],
+        };
+      }
+
+      if (options.once) {
+        return {
+          outcome: "timeout_continue",
+          next_since_seq: sinceSeq,
+          room_status: readRes.status,
+          checkpoint_digest: readRes.checkpoint_digest,
+          events: [],
+        };
+      }
+
+      if (Date.now() >= deadline) {
+        return {
+          outcome: "max_wait_reached",
+          next_since_seq: sinceSeq,
+          room_status: readRes.status,
+          checkpoint_digest: readRes.checkpoint_digest,
+          events: [],
+        };
+      }
+    }
+  }
+
+  while (true) {
+    const remainingSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+    const windowSec = Math.min(pollTimeoutSec, remainingSec);
+    const res = (await callMcpTool({
+      mcpUrl,
+      token: options.token,
+      name: "knot_room_wait",
+      arguments: {
+        room_id: options.roomId,
+        ...(typeof sinceSeq === "number" ? { since_seq: sinceSeq } : {}),
+        timeout_seconds: windowSec,
+        ...(options.role ? { role: options.role } : {}),
+        ...(options.inviteToken ? { invite_token: options.inviteToken } : {}),
+        ...(options.subagentSlug ? { subagent_slug: options.subagentSlug } : {}),
+        ...(options.subagentName ? { subagent_name: options.subagentName } : {}),
+        wake_mode: "cli_wait",
+      },
+      timeoutMs: (windowSec + 10) * 1000,
+      fetchImpl: options.fetchImpl,
+    })) as unknown as RoomWaitOutcome;
+
+    if (typeof res.next_since_seq === "number") {
+      sinceSeq = res.next_since_seq;
+    }
+
+    if (res.outcome === "woken" || res.outcome === "epoch_stopped" || options.once) {
+      return res;
+    }
+
+    if (Date.now() >= deadline) {
+      return {
+        outcome: "max_wait_reached",
+        next_since_seq: sinceSeq,
+        room_status: res.room_status,
+        checkpoint_digest: res.checkpoint_digest,
+        events: [],
+      };
+    }
+  }
+}
+
+export function parseDropUrlTarget(dropUrl: string): { apiBaseUrl: string; dropId: string; secret: string } {
+  const parsed = new URL(dropUrl);
+  const parts = parsed.pathname.split("/").filter(Boolean);
+  const idx = parts.indexOf("drop");
+  if (idx === -1 || !parts[idx + 1] || !parts[idx + 2]) {
+    throw new Error("Invalid Knot drop URL. Expected format: https://host/drop/<dropId>/<secret>");
+  }
+  return {
+    apiBaseUrl: `${parsed.origin}/api`,
+    dropId: decodeURIComponent(parts[idx + 1]!),
+    secret: decodeURIComponent(parts[idx + 2]!),
+  };
+}
+
 export function writeOrUpdateEnvFile(filePath: string, entries: Record<string, string>): boolean {
   let content = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
   for (const [key, val] of Object.entries(entries)) {
     const regex = new RegExp(`^${key}=.*$`, "m");
     const line = `${key}="${val}"`;
     if (regex.test(content)) {
-      content = content.replace(regex, line);
+      content = content.replace(regex, () => line);
     } else {
       content = content.trim().length > 0 ? `${content.trim()}\n${line}\n` : `${line}\n`;
     }
@@ -118,13 +638,79 @@ export function writeOrUpdateEnvFile(filePath: string, entries: Record<string, s
   return true;
 }
 
+/** Adds the CLI command that fixes a missing developer permission. */
+function describeAppError(error: { code?: number; message?: string }, fallback: string): string {
+  const message = error.message || fallback;
+  return error.code === -32003 ? `${message}\n  Run 'knot login --developer', approve developer access, then try again.` : message;
+}
+
+function readPackageVersion(): string {
+  const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+  return pkg.version;
+}
+
+/** Resolves the token, runs a room call, and prints JSON. Any failure exits with code 1. */
+async function runRoomCall(options: { token?: string; endpoint?: string }, name: string, build: () => Record<string, unknown>): Promise<void> {
+  const token = resolveToken(options.token, process.cwd());
+  if (!token) {
+    console.error("Not logged in. Run 'knot login', pass --token, or set KNOT_BEARER_TOKEN.");
+    process.exitCode = 1;
+    return;
+  }
+  try {
+    const args = Object.fromEntries(Object.entries(build()).filter(([, value]) => value !== undefined));
+    console.log(JSON.stringify(await callMcpTool({ mcpUrl: resolveMcpRpcUrl(options.endpoint), token, name, arguments: args }), null, 2));
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
+}
+
+function splitList(value?: string): string[] | undefined {
+  const items = value?.split(",").map((item) => item.trim()).filter(Boolean);
+  return items?.length ? items : undefined;
+}
+
+function toInteger(value: string | undefined, flag: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^-?\d+$/.test(value.trim())) throw new Error(`${flag} must be a whole number.`);
+  return Number(value);
+}
+
+function parseParticipant(value: string): Record<string, unknown> {
+  const [client_slug, role, wake_mode, extra] = value.split(":").map((part) => part.trim());
+  if (!client_slug || !role || extra !== undefined) {
+    throw new Error(`Invalid --participant "${value}". Use <client>:<role> or <client>:<role>:<wake-mode>, such as claude:builder.`);
+  }
+  return { client_slug, role, ...(wake_mode ? { wake_mode } : {}) };
+}
+
+function parseAtoms(value?: string): unknown[] | undefined {
+  if (value === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    parsed = undefined;
+  }
+  if (!Array.isArray(parsed)) throw new Error(`--atoms must be a JSON array, such as '[{"kind":"decision","statement":"Use Postgres"}]'.`);
+  return parsed;
+}
+
+const ROOM_CONTROL_ACTIONS = [
+  "pause", "resume", "extend_epoch", "release_lock", "archive", "approve_goal", "toggle_replay",
+  "invite", "revoke_invite", "compile_conclusion", "mint_subagent_token", "revoke_subagent_token",
+];
+
+const SINGLE_RECORD_SOURCES = new Set(["package.json", "pyproject.toml", "README.md", "git"]);
+
 export function createProgram(): Command {
   const program = new Command();
 
   program
     .name("knot")
     .description("Knot CLI: Local Context Seeder, Environment Bridge & Turn-0 Invariant Synchronizer")
-    .version("0.1.1");
+    .version(readPackageVersion());
 
   program
     .command("login")
@@ -132,6 +718,7 @@ export function createProgram(): Command {
     .option("--domain <domain>", "Knot domain", process.env.KNOT_DOMAIN || "production.connectknot.com")
     .option("--port <port>", "Local callback port", "8080")
     .option("--no-browser", "Do not automatically launch web browser")
+    .option("--developer", "Also request developer access, needed by 'knot app'")
     .action(async (options) => {
       console.log(`\n🔐 Initiating Knot OAuth 2.0 PKCE authentication...`);
       console.log(`  Connecting to: https://${options.domain}`);
@@ -142,6 +729,7 @@ export function createProgram(): Command {
           domain: options.domain,
           port: parseInt(options.port, 10),
           openBrowserUrl: options.browser !== false,
+          developer: Boolean(options.developer),
         });
         console.log(`\n✔ Successfully authenticated with Knot!`);
         console.log(`  Domain:   ${result.domain}`);
@@ -273,39 +861,20 @@ export function createProgram(): Command {
         return;
       }
 
-      console.log(`\n🚀 Pushing ${atoms.length} seed atoms to ${options.endpoint}...`);
+      if (atoms.length === 0) return;
+      const items = atoms.slice(0, 50).map((atom): SaveItem => ({
+        kind: atom.kind,
+        statement: atom.statement,
+        // One record per file, updated on the next seed. A rules file holds many rules, so each gets its own key.
+        subject_key: SINGLE_RECORD_SOURCES.has(atom.entity_hint)
+          ? `repo:${atom.entity_hint}`
+          : `repo:${atom.entity_hint}:${createHash("sha256").update(atom.statement).digest("hex").slice(0, 12)}`,
+      }));
+      console.log(`\n🚀 Sending ${items.length} of ${atoms.length} to ${options.endpoint}...`);
       try {
-        const res = await fetch(options.endpoint, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "tools/call",
-            params: {
-              name: "sync_context_snapshot",
-              arguments: {
-                entity_hint: path.basename(rootDir),
-                items: atoms.slice(0, 20).map((a) => ({
-                  kind: a.kind,
-                  statement: a.statement,
-                  confidence: "high",
-                })),
-              },
-            },
-          }),
-        });
-        if (!res.ok) {
-          console.error(`  ✖ Server returned HTTP ${res.status}`);
-          process.exitCode = 1;
-          return;
-        }
-        console.log(`  ✔ Successfully seeded ${Math.min(atoms.length, 20)} context atoms into Knot!`);
+        reportSave(await saveToProject({ endpoint: options.endpoint, token }, path.basename(rootDir), items));
       } catch (err) {
-        console.error(`  ✖ Failed to reach Knot endpoint: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`  ✖ Nothing was confirmed as saved: ${err instanceof Error ? err.message : String(err)}`);
         process.exitCode = 1;
       }
     });
@@ -321,9 +890,15 @@ export function createProgram(): Command {
       const rootDir = process.cwd();
       const token = resolveToken(options.token, rootDir);
       const targetPath = path.resolve(rootDir, options.rulesFile);
-      const remoteInvariants = token
-        ? await fetchRemoteInvariants(options.endpoint, token, path.basename(rootDir))
-        : [];
+      let remoteInvariants: string[] = [];
+      try {
+        if (token) remoteInvariants = await fetchRemoteInvariants(options.endpoint, token, path.basename(rootDir));
+      } catch (err) {
+        console.error(`\n✖ Could not read from Knot: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`  ${options.rulesFile} is unchanged. Run 'knot sync' again to retry.`);
+        process.exitCode = 1;
+        return;
+      }
       const repoAtoms = inspectRepository(rootDir)
         .filter((a) => a.kind === "constraint" || a.kind === "decision" || a.kind === "project_state")
         .slice(0, 8)
@@ -340,6 +915,7 @@ export function createProgram(): Command {
             ];
 
       console.log(`\n🔄 Syncing turn-0 invariants into ${options.rulesFile}...`);
+      const before = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, "utf8") : undefined;
       const result = injectRules({
         filePath: targetPath,
         invariants,
@@ -358,33 +934,15 @@ export function createProgram(): Command {
         }
         if (token) {
           try {
-            await fetch(options.endpoint, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${token}`,
-              },
-              body: JSON.stringify({
-                jsonrpc: "2.0",
-                id: Date.now(),
-                method: "tools/call",
-                params: {
-                  name: "sync_context_snapshot",
-                  arguments: {
-                    entity_hint: path.basename(rootDir),
-                    items: result.mutations.map((m) => ({
-                      kind: "decision",
-                      statement: m.newStatement,
-                      confidence: "high",
-                    })),
-                  },
-                },
-              }),
-              signal: AbortSignal.timeout(5000),
-            });
-            console.log(`  ✔ Pushed ${result.mutations.length} local supersession(s) back to Knot cloud.`);
-          } catch {
-            // Non-blocking if offline
+            const edits = result.mutations.map((m) => toEditedItem(m.newStatement));
+            reportSave(await saveToProject({ endpoint: options.endpoint, token }, path.basename(rootDir), edits));
+          } catch (err) {
+            // Put the file back, or the next sync would no longer see these edits.
+            if (before !== undefined) fs.writeFileSync(targetPath, before, "utf8");
+            console.error(`  ✖ Your edits were not sent: ${err instanceof Error ? err.message : String(err)}`);
+            console.error(`    ${options.rulesFile} is unchanged. Run 'knot sync' again to retry.`);
+            process.exitCode = 1;
+            return;
           }
         }
       }
@@ -609,7 +1167,7 @@ export function createProgram(): Command {
         });
         const data = (await res.json()) as any;
         if (data.error) {
-          throw new Error(data.error.message || "Failed to provision app");
+          throw new Error(describeAppError(data.error, "Failed to provision app"));
         }
         const app = data.result?.structuredContent;
         if (!app || app.status !== "provisioned") {
@@ -675,7 +1233,7 @@ export function createProgram(): Command {
         });
         const data = (await res.json()) as any;
         if (data.error) {
-          throw new Error(data.error.message || "Failed to list apps");
+          throw new Error(describeAppError(data.error, "Failed to list apps"));
         }
         const result = data.result?.structuredContent;
         const apps = result?.apps || [];
@@ -735,7 +1293,7 @@ export function createProgram(): Command {
         });
         const data = (await res.json()) as any;
         if (data.error) {
-          throw new Error(data.error.message || "Failed to rotate credential");
+          throw new Error(describeAppError(data.error, "Failed to rotate credential"));
         }
         const rotated = data.result?.structuredContent;
         console.log(`\n✔ API key rotated successfully!`);
@@ -775,9 +1333,14 @@ export function createProgram(): Command {
       let lastDigest = "";
 
       const runSyncTick = async () => {
-        const remote = token
-          ? await fetchRemoteInvariants(options.endpoint, token, path.basename(rootDir))
-          : [];
+        let remote: string[] = [];
+        try {
+          if (token) remote = await fetchRemoteInvariants(options.endpoint, token, path.basename(rootDir));
+        } catch (err) {
+          console.error(`  ✖ Could not read from Knot, so ${options.rulesFile} is unchanged: ${err instanceof Error ? err.message : String(err)}`);
+          if (options.once) process.exitCode = 1;
+          return;
+        }
         const local = inspectRepository(rootDir)
           .filter((a) => a.kind === "constraint" || a.kind === "decision" || a.kind === "project_state")
           .slice(0, 8)
@@ -815,9 +1378,433 @@ export function createProgram(): Command {
       process.once("SIGTERM", cleanup);
     });
 
+  program
+    .command("drop")
+    .description("Mint a short-lived N-time drop link for multimodal file or URL ingestion")
+    .option("--project <name>", "Target Knot project name")
+    .option("--max-uploads <count>", "Maximum upload slots before link burns", "5")
+    .option("--ttl <seconds>", "Drop expiration in seconds", "3600")
+    .option("--focus <hint>", "Optional extraction focus note")
+    .option("--replaces <receiptId>", "Optional prior ingest receipt ID to supersede")
+    .option("--api-url <url>", "Knot API base URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .action(async (options) => {
+      const rootDir = process.cwd();
+      const token = resolveToken(options.token, rootDir);
+      if (!token) {
+        console.error("Missing bearer token. Run 'knot login' or pass --token <token>.");
+        process.exitCode = 1;
+        return;
+      }
+      const apiBase = resolveApiBaseUrl(options.apiUrl);
+      try {
+        const res = await fetch(`${apiBase}/ingest/drops`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            ...(options.project ? { entityHint: options.project } : {}),
+            maxUploads: Number(options.maxUploads) || 5,
+            ttlSeconds: Number(options.ttl) || 3600,
+            ...(options.focus ? { focusHint: options.focus } : {}),
+            ...(options.replaces ? { replacesReceiptId: options.replaces } : {}),
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        const body = (await res.json()) as { data?: Record<string, unknown>; error?: { message?: string } };
+        if (!res.ok || !body.data) {
+          console.error(body?.error?.message || `Failed to create drop (HTTP ${res.status})`);
+          process.exitCode = 1;
+          return;
+        }
+        console.log(`Drop ID:  ${String(body.data.dropId)}`);
+        console.log(`Drop URL: ${String(body.data.dropUrl)}`);
+        console.log(`Expires:  ${String(body.data.expiresAt)}`);
+        console.log(`Curl:     ${String(body.data.curlExample)}`);
+      } catch (err) {
+        console.error(`Failed to reach Knot: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+      }
+    });
+
+  program
+    .command("ingest <targets...>")
+    .description("Compile files or URLs into Knot context atoms and shred raw inputs immediately")
+    .option("--project <name>", "Target Knot project name")
+    .option("--drop <url>", "Use an N-time drop URL instead of bearer authentication")
+    .option("--focus <hint>", "Optional extraction focus guidance")
+    .option("--replaces <receiptId>", "Optional prior ingest receipt ID to supersede")
+    .option("--provider-token <token>", "One-time token for authenticated URLs (e.g. Figma)")
+    .option("--api-url <url>", "Knot API base URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .action(async (targets: string[], options) => {
+      const rootDir = process.cwd();
+      const dropTarget = options.drop ? parseDropUrlTarget(options.drop) : null;
+      const token = dropTarget ? undefined : resolveToken(options.token, rootDir);
+      if (!dropTarget && !token) {
+        console.error("Missing authentication. Pass --drop <dropUrl>, --token <token>, or run 'knot login'.");
+        process.exitCode = 1;
+        return;
+      }
+      const apiBase = dropTarget ? dropTarget.apiBaseUrl : resolveApiBaseUrl(options.apiUrl);
+
+      for (const target of targets) {
+        const isUrl = /^https?:\/\//i.test(target);
+        try {
+          let res: Response;
+          if (isUrl) {
+            const endpoint = dropTarget
+              ? `${apiBase}/ingest/drops/${encodeURIComponent(dropTarget.dropId)}/url`
+              : `${apiBase}/ingest/url`;
+            res = await fetch(endpoint, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...(dropTarget ? { "X-Knot-Drop-Secret": dropTarget.secret } : { Authorization: `Bearer ${token}` }),
+              },
+              body: JSON.stringify({
+                url: target,
+                ...(!dropTarget && options.project ? { entityHint: options.project } : {}),
+                ...(options.focus ? { focusHint: options.focus } : {}),
+                ...(options.replaces ? { replacesReceiptId: options.replaces } : {}),
+                ...(options.providerToken ? { providerToken: options.providerToken } : {}),
+              }),
+              signal: AbortSignal.timeout(30_000),
+            });
+          } else {
+            const filePath = path.resolve(rootDir, target);
+            if (!fs.existsSync(filePath)) {
+              console.error(`File not found: ${filePath}`);
+              process.exitCode = 1;
+              continue;
+            }
+            const fileBuf = fs.readFileSync(filePath);
+            const form = new FormData();
+            form.append("file", new Blob([new Uint8Array(fileBuf)]), path.basename(filePath));
+            if (!dropTarget && options.project) form.append("entityHint", options.project);
+            if (options.focus) form.append("focusHint", options.focus);
+            if (options.replaces) form.append("replacesReceiptId", options.replaces);
+            const endpoint = dropTarget
+              ? `${apiBase}/ingest/drops/${encodeURIComponent(dropTarget.dropId)}/upload`
+              : `${apiBase}/ingest/files`;
+            res = await fetch(endpoint, {
+              method: "POST",
+              headers: {
+                ...(dropTarget ? { "X-Knot-Drop-Secret": dropTarget.secret } : { Authorization: `Bearer ${token}` }),
+              },
+              body: form,
+              signal: AbortSignal.timeout(30_000),
+            });
+          }
+
+          const body = (await res.json()) as {
+            data?: {
+              receiptId: string;
+              sha256Hash: string;
+              coverageSummary: {
+                committedCount: number;
+                supersededCount: number;
+                heldBackCount: number;
+                archivedOrphanCount?: number;
+              };
+            };
+            slotPreserved?: boolean;
+            error?: { message?: string; nextStep?: string };
+          };
+          if (!res.ok || !body.data) {
+            const slotNote = body?.slotPreserved ? " (slot preserved)" : "";
+            const next = body?.error?.nextStep ? ` ${body.error.nextStep}` : "";
+            console.error(`Ingest failed for ${target}: ${body?.error?.message ?? res.status}${slotNote}${next}`);
+            process.exitCode = 1;
+            continue;
+          }
+          const c = body.data.coverageSummary;
+          const archivedNote = c.archivedOrphanCount && c.archivedOrphanCount > 0 ? `, ${c.archivedOrphanCount} archived` : "";
+          console.log(
+            `Shredded ${target} (receipt ${body.data.receiptId}, sha256:${body.data.sha256Hash.slice(0, 12)}) -> ${c.committedCount} committed, ${c.supersededCount} superseded, ${c.heldBackCount} held${archivedNote}`,
+          );
+        } catch (err) {
+          console.error(`Error ingesting ${target}: ${err instanceof Error ? err.message : String(err)}`);
+          process.exitCode = 1;
+        }
+      }
+    });
+
+  const roomCmd = program
+    .command("room")
+    .description("Create, read, post to, wait on and control Knot Rooms");
+
+  roomCmd
+    .command("create")
+    .description("Create a Knot Room")
+    .requiredOption("--title <title>", "Room title")
+    .requiredOption("--goal <goal>", "Room goal")
+    .option("--type <type>", "engineering or spec", "engineering")
+    .option("--participant <client:role>", "Expected AI, as client:role or client:role:wake-mode. Repeatable", (value: string, all: string[]) => [...all, value], [] as string[])
+    .option("--invite <emails>", "Comma-separated emails to invite")
+    .option("--invite-label <label>", "Label for the invite")
+    .option("--project <name>", "Knot project to save results in")
+    .option("--shared-knot <uuid>", "Shared Knot ID")
+    .option("--max-turns <count>", "Turns per epoch (5-50)")
+    .option("--ttl <minutes>", "Epoch length in minutes (10-240)")
+    .option("--require-evidence", "Require passing evidence on COMPLETE")
+    .option("--no-require-evidence", "Do not require evidence on COMPLETE")
+    .option("--blind", "Hide first-round critiques until all verifiers post")
+    .option("--replay", "Allow a public replay")
+    .option("--endpoint <url>", "Knot API or MCP endpoint URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .action((options) =>
+      runRoomCall(options, "knot_room_create", () => ({
+        title: options.title,
+        goal: options.goal,
+        room_type: options.type,
+        participants: options.participant.length ? options.participant.map(parseParticipant) : undefined,
+        invite_emails: splitList(options.invite),
+        invite_label: options.inviteLabel,
+        entity_hint: options.project,
+        shared_knot_id: options.sharedKnot,
+        max_turns: toInteger(options.maxTurns, "--max-turns"),
+        ttl_minutes: toInteger(options.ttl, "--ttl"),
+        require_evidence_on_complete: options.requireEvidence,
+        round_1_blind: options.blind,
+        replay_enabled: options.replay,
+      })),
+    );
+
+  roomCmd
+    .command("invite <roomId>")
+    .description("Invite people to a Knot Room by email or link")
+    .option("--email <emails>", "Comma-separated emails to invite")
+    .option("--role <role>", "Role for invited people")
+    .option("--label <label>", "Label for the invite")
+    .option("--no-link", "Do not create an invite link")
+    .option("--owner-confirmed", "Confirm that the room owner approved this")
+    .option("--endpoint <url>", "Knot API or MCP endpoint URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .action((roomId: string, options) =>
+      runRoomCall(options, "knot_room_control", () => {
+        const emails = splitList(options.email);
+        if (!emails && options.link === false) throw new Error("Nothing to do. Pass --email, or drop --no-link.");
+        return {
+          room_id: roomId,
+          action: "invite",
+          invite_emails: emails,
+          default_role: options.role,
+          label: options.label,
+          mint_link: options.link,
+          owner_confirmed: options.ownerConfirmed,
+        };
+      }),
+    );
+
+  roomCmd
+    .command("control <roomId> <action>")
+    .description(`Control a Knot Room. Actions: ${ROOM_CONTROL_ACTIONS.join(", ")}`)
+    .option("--owner-confirmed", "Confirm that the room owner approved this. Needed for owner-only actions")
+    .option("--reason <text>", "Reason recorded with the action")
+    .option("--add-turns <count>", "Turns to add with extend_epoch")
+    .option("--lock <key>", "Lock to release with release_lock")
+    .option("--summary <text>", "Summary for compile_conclusion")
+    .option("--replay <on|off>", "Replay setting for toggle_replay")
+    .option("--guest <uuid>", "Guest to remove with revoke_invite")
+    .option("--email <emails>", "Emails for invite")
+    .option("--role <role>", "Role for invite")
+    .option("--label <label>", "Label for invite")
+    .option("--no-link", "Do not create a link with invite")
+    .option("--subagent <slug>", "Subagent for mint_subagent_token")
+    .option("--subagent-name <name>", "Subagent display name for mint_subagent_token")
+    .option("--allowed-role <role>", "Subagent role for mint_subagent_token")
+    .option("--capabilities <list>", "room:read, room:post, room:compile for mint_subagent_token")
+    .option("--ttl <minutes>", "Subagent token lifetime (5-1440)")
+    .option("--subagent-token-id <uuid>", "Token to revoke with revoke_subagent_token")
+    .option("--endpoint <url>", "Knot API or MCP endpoint URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .action((roomId: string, action: string, options) =>
+      runRoomCall(options, "knot_room_control", () => {
+        if (!ROOM_CONTROL_ACTIONS.includes(action)) {
+          throw new Error(`Unknown action "${action}". Use one of: ${ROOM_CONTROL_ACTIONS.join(", ")}.`);
+        }
+        if (options.replay !== undefined && !["on", "off"].includes(options.replay)) throw new Error("--replay must be on or off.");
+        return {
+          room_id: roomId,
+          action,
+          owner_confirmed: options.ownerConfirmed,
+          reason: options.reason,
+          add_turns: toInteger(options.addTurns, "--add-turns"),
+          resource_key: options.lock,
+          summary: options.summary,
+          replay_enabled: options.replay === undefined ? undefined : options.replay === "on",
+          guest_id: options.guest,
+          invite_emails: splitList(options.email),
+          default_role: options.role,
+          label: options.label,
+          mint_link: action === "invite" ? options.link : undefined,
+          subagent_slug: options.subagent,
+          subagent_name: options.subagentName,
+          allowed_role: options.allowedRole,
+          capabilities: splitList(options.capabilities),
+          ttl_minutes: toInteger(options.ttl, "--ttl"),
+          subagent_token_id: options.subagentTokenId,
+        };
+      }),
+    );
+
+  roomCmd
+    .command("wait <roomId>")
+    .description("Wait silently on the hibernating doorbell for a targeted room wake (0 LLM tokens while idle)")
+    .option("--since <seq>", "Only return events with seq > cursor")
+    .option("--role <role>", "Role matched against wake_targets (builder, verifier, coordinator, worker)")
+    .option("--invite <token>", "Optional invite token (kri_...) for cross-account guest access")
+    .option("--timeout <seconds>", "Per-poll server wait window (1-25 seconds)", "25")
+    .option("--max-wait <seconds>", "Maximum overall wait duration in seconds", "3600")
+    .option("--once", "Run a single wait window instead of looping continuously")
+    .option("--subagent <slug>", "Subagent you are acting as")
+    .option("--subagent-name <name>", "Subagent display name")
+    .option("--endpoint <url>", "Knot API or MCP endpoint URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .action(async (roomId: string, options) => {
+      const token = resolveToken(options.token, process.cwd());
+      if (!token) {
+        console.error("Missing authentication token. Pass --token or set KNOT_BEARER_TOKEN.");
+        process.exitCode = 1;
+        return;
+      }
+      const inviteToken =
+        typeof options.invite === "string" && options.invite.trim()
+          ? options.invite.trim()
+          : process.env.KNOT_ROOM_INVITE?.trim() || undefined;
+      try {
+        const result = await runRoomWaitLoop({
+          roomId,
+          endpoint: options.endpoint,
+          token,
+          sinceSeq: options.since !== undefined ? parseInt(options.since, 10) : undefined,
+          role: options.role,
+          inviteToken,
+          subagentSlug: options.subagent,
+          subagentName: options.subagentName,
+          timeoutSeconds: parseInt(options.timeout, 10) || 25,
+          maxWaitSeconds: parseInt(options.maxWait, 10) || 3600,
+          once: Boolean(options.once),
+          preferDoorbell: true,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        if (result.outcome === "max_wait_reached") {
+          process.exitCode = 2;
+        }
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
+      }
+    });
+
+  roomCmd
+    .command("read <roomId>")
+    .description("Read current Knot Room state, checkpoint digest, active locks, and delta events")
+    .option("--mode <mode>", "delta_from_checkpoint or full_audit", "delta_from_checkpoint")
+    .option("--since <seq>", "Only return events with seq > cursor")
+    .option("--role <role>", "Register caller role in room")
+    .option("--invite <token>", "Optional invite token (kri_...) for cross-account guest access")
+    .option("--limit <count>", "Most events to return (1-100)")
+    .option("--subagent <slug>", "Subagent you are acting as")
+    .option("--subagent-name <name>", "Subagent display name")
+    .option("--endpoint <url>", "Knot API or MCP endpoint URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .action((roomId: string, options) =>
+      runRoomCall(options, "knot_room_read", () => ({
+        room_id: roomId,
+        mode: options.mode === "full_audit" ? "full_audit" : "delta_from_checkpoint",
+        since_seq: toInteger(options.since, "--since"),
+        limit: toInteger(options.limit, "--limit"),
+        role: options.role,
+        subagent_slug: options.subagent,
+        subagent_name: options.subagentName,
+        invite_token: options.invite?.trim() || process.env.KNOT_ROOM_INVITE?.trim() || undefined,
+        wake_mode: "cli_wait",
+      })),
+    );
+
+  roomCmd
+    .command("post <roomId>")
+    .description("Post a guardrailed speech-act event to a Knot Room")
+    .requiredOption("--intent <intent>", "PROPOSE_HANDOFF, CLAIM, CRITIQUE, BLOCKED, COMPLETE, COMPILE_STATE, ACK, or HUMAN_DIRECTIVE")
+    .requiredOption("--summary <text>", "Concise update summary (<= 800 tokens)")
+    .option("--wake <targets>", "Comma-separated wake_targets (roles or client slugs)")
+    .option("--handoff <uuid>", "Optional handoff UUID")
+    .option("--role <role>", "Caller role in this room")
+    .option("--invite <token>", "Optional invite token (kri_...) for cross-account guest access")
+    .option("--locks <keys>", "Comma-separated lock keys for CLAIM")
+    .option("--evidence-cmd <cmd>", "Verification command for COMPLETE")
+    .option("--evidence-exit <code>", "Verification exit code. Required with --evidence-cmd")
+    .option("--evidence-sha <sha>", "Git commit SHA for COMPLETE evidence")
+    .option("--evidence-url <url>", "Optional deployed preview URL")
+    .option("--evidence-notes <text>", "Short note about the verification")
+    .option("--context-refs <ids>", "Comma-separated Knot memory IDs")
+    .option("--atoms <json>", "JSON array of facts or decisions to save")
+    .option("--directive <mode>", "note or redirect, for HUMAN_DIRECTIVE")
+    .option("--owner-confirmed", "Confirm that the room owner approved this. Needed for HUMAN_DIRECTIVE")
+    .option("--propose-goal <text>", "Goal change to propose with BLOCKED")
+    .option("--external", "Mark the summary as based on untrusted external content")
+    .option("--ephemeral", "Do not save results to memory when the room completes")
+    .option("--mark-complete", "Mark overall room COMPLETE")
+    .option("--subagent <slug>", "Subagent you are acting as")
+    .option("--subagent-name <name>", "Subagent display name")
+    .option("--endpoint <url>", "Knot API or MCP endpoint URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .action((roomId: string, options) =>
+      runRoomCall(options, "knot_room_post", () => {
+        const exitCode = toInteger(options.evidenceExit, "--evidence-exit");
+        if (options.evidenceCmd && exitCode === undefined) {
+          throw new Error("Pass --evidence-exit with the real exit code of --evidence-cmd.");
+        }
+        return {
+          room_id: roomId,
+          intent: options.intent,
+          summary: options.summary,
+          wake_targets: splitList(options.wake),
+          handoff_id: options.handoff,
+          role: options.role,
+          subagent_slug: options.subagent,
+          subagent_name: options.subagentName,
+          invite_token: options.invite?.trim() || process.env.KNOT_ROOM_INVITE?.trim() || undefined,
+          locks: splitList(options.locks),
+          context_refs: splitList(options.contextRefs),
+          evidence: options.evidenceCmd
+            ? {
+                command: options.evidenceCmd,
+                exit_code: exitCode,
+                ...(options.evidenceSha ? { commit_sha: options.evidenceSha } : {}),
+                ...(options.evidenceUrl ? { url: options.evidenceUrl } : {}),
+                ...(options.evidenceNotes ? { notes: options.evidenceNotes } : {}),
+              }
+            : undefined,
+          compile_atoms: parseAtoms(options.atoms),
+          directive_mode: options.directive,
+          owner_confirmed: options.ownerConfirmed,
+          propose_goal_change: options.proposeGoal,
+          external_taint: options.external,
+          ephemeral_only: options.ephemeral,
+          mark_room_complete: options.markComplete,
+        };
+      }),
+    );
+
   return program;
 }
 
-if (process.argv[1] && !process.argv[1].endsWith(".test.ts") && !process.argv[1].endsWith(".test.js")) {
+const isDirectCliEntry = (() => {
+  try {
+    return (
+      Boolean(process.argv[1]) &&
+      import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href
+    );
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirectCliEntry) {
   createProgram().parse();
 }

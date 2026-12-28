@@ -22,9 +22,6 @@ Or install directly from GitHub (releases / repository):
 ```bash
 # Direct from GitHub repository
 npm install -g github:ConnectKnot/knot-cli
-
-# Direct from GitHub Release tarball
-npm install -g https://github.com/ConnectKnot/knot-cli/releases/download/v0.1.1/knot-ai-cli-0.1.1.tgz
 ```
 
 ---
@@ -54,7 +51,7 @@ Configure this repository to use Knot for Turn-0 context continuity:
 ## Quickstart
 
 ### 1. Log in with Knot
-Authenticate with your Knot account via browser OAuth 2.0 PKCE. Credentials are encrypted and stored locally in `~/.knot/credentials.json`:
+Authenticate with your Knot account via browser OAuth 2.0 PKCE. Credentials are saved in `~/.knot/credentials.json`, readable only by your user account:
 ```bash
 knot login
 ```
@@ -78,8 +75,11 @@ knot doctor
 ### `knot login`
 Authenticates via browser-based OAuth 2.0 PKCE with Knot and saves credentials locally.
 ```bash
-knot login [--domain <domain>] [--port <port>] [--no-browser]
+knot login [--domain <domain>] [--port <port>] [--no-browser] [--developer]
 ```
+Add `--developer` to use `knot app`.
+
+The sign-in link is always printed. Add `--no-browser` to open it yourself.
 
 ### `knot whoami`
 Displays your current Knot authentication status and checks connectivity to the Knot MCP gateway.
@@ -106,12 +106,14 @@ knot seed --dry-run
 # Push scrubbed context atoms to Knot cloud
 knot seed --push
 ```
+Seeding again updates the records for `package.json`, `pyproject.toml`, `README.md` and the git branch. The command exits with code 1 if anything was not saved.
 
 ### `knot sync`
 Syncs active Knot project invariants directly into `.cursorrules` or `.windsurfrules`. Preserves user-defined custom rules and idempotently updates Knot-managed blocks:
 ```bash
 knot sync [--rules-file .cursorrules] [--branch main]
 ```
+Edits you make inside the Knot block are saved to Knot. If Knot can't be reached or refuses, the file stays as it was and the command exits with code 1.
 
 ### `knot watch`
 Starts a lightweight local background daemon to poll for incoming agent handoffs and project invariant updates:
@@ -140,6 +142,38 @@ knot hook post-commit
 # Agent stop: captures completed turns and ratified invariants
 knot hook agent-stop
 ```
+
+### `knot app`
+Creates and manages developer apps and API keys. Requires `knot login --developer`.
+```bash
+knot app create --name "My App" --write-env
+knot app list
+knot app rotate --product-id <id> --write-env
+```
+
+### `knot drop`
+Creates a limited-use upload link for adding files to Knot.
+```bash
+knot drop [--project <name>] [--max-uploads <count>] [--ttl <seconds>]
+```
+
+### `knot ingest`
+Adds files or URLs to Knot.
+```bash
+knot ingest <targets...> [--project <name>] [--drop <url>]
+```
+
+### `knot room`
+Creates and runs Knot Rooms. Every command prints JSON.
+```bash
+knot room create --title "Fix login" --goal "Ship the login fix" --participant claude:builder --participant cursor:verifier
+knot room invite <roomId> --email teammate@example.com
+knot room read <roomId>
+knot room post <roomId> --intent CLAIM --summary "Taking the login bug"
+knot room wait <roomId>
+knot room control <roomId> pause --owner-confirmed
+```
+Run `knot room <command> --help` for every option.
 
 ### `knot logout`
 Clears stored credentials from `~/.knot/credentials.json`:
