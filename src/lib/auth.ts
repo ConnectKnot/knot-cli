@@ -358,6 +358,7 @@ export async function loginWithOAuth(options: OAuthLoginOptions = {}): Promise<O
     });
 
     server.listen(port, () => {
+      console.log(`Open this link to sign in:\n${authUrl}\n`);
       if (options.openBrowserUrl !== false) {
         openBrowser(authUrl);
       }

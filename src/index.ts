@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import { execSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -39,41 +40,28 @@ export function resolveToken(explicitToken?: string, rootDir?: string): string |
   return undefined;
 }
 
-async function fetchRemoteInvariants(endpoint: string, token: string, query: string): Promise<string[]> {
-  try {
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: Date.now(),
-        method: "tools/call",
-        params: {
-          name: "get_relevant_context",
-          arguments: { query, max_items: 8 },
-        },
-      }),
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) return [];
-    const payload = (await res.json()) as {
-      result?: { content?: Array<{ type?: string; text?: string }> };
-    };
-    const textBlock = payload.result?.content?.find((c) => c.type === "text")?.text;
-    if (!textBlock) return [];
-    const parsed = JSON.parse(textBlock) as {
-      items?: Array<{ kind?: string; statement?: string }>;
-    };
-    if (!Array.isArray(parsed.items)) return [];
-    return parsed.items
-      .filter((item) => typeof item.statement === "string" && item.statement.trim().length > 0)
-      .map((item) => `[${(item.kind || "fact").toUpperCase()}] ${item.statement!.trim()}`);
-  } catch {
-    return [];
-  }
+const RULE_KINDS = ["constraint", "decision", "goal", "project_state"];
+
+/** Reads up to 8 current rules for this project. Throws when Knot can't be read, so callers keep the file they have. */
+async function fetchRemoteInvariants(endpoint: string, token: string, project: string): Promise<string[]> {
+  const result = (await callMcpTool({
+    mcpUrl: resolveMcpRpcUrl(endpoint),
+    token,
+    name: "get_relevant_context",
+    arguments: { entity_hint: project },
+    timeoutMs: 10_000,
+  })) as { items?: Array<{ kind?: string; statement?: string }> };
+  return (result.items ?? [])
+    .filter((item) => RULE_KINDS.includes(item.kind ?? "") && item.statement?.trim())
+    .slice(0, 8)
+    .map((item) => `[${item.kind!.toUpperCase()}] ${item.statement!.trim().split("\n")[0]}`);
+}
+
+/** Turns an edited line such as "[CONSTRAINT] Never push to main" back into the item to save. */
+function toEditedItem(line: string): SaveItem {
+  const match = /^\[([A-Z_]+)\]\s+(.+)$/s.exec(line);
+  const kind = match?.[1]!.toLowerCase();
+  return kind && RULE_KINDS.includes(kind) ? { kind, statement: match![2]! } : { kind: "decision", statement: line };
 }
 
 export function runDoctorChecks(rootDir: string) {
@@ -381,6 +369,50 @@ export async function callMcpTool(params: {
   return txt ? (JSON.parse(txt) as Record<string, unknown>) : {};
 }
 
+interface SaveItem {
+  kind: string;
+  statement: string;
+  subject_key?: string;
+}
+
+interface SaveCounts {
+  saved: number;
+  waiting: number;
+  unclear: number;
+  errors: string[];
+}
+
+/** Saves items to one Knot project and counts what happened to each. Throws when Knot refuses the call. */
+async function saveToProject(options: { endpoint: string; token: string }, project: string, items: SaveItem[]): Promise<SaveCounts> {
+  const sent = items.map((item) => ({ ...item, statement: item.statement.slice(0, 16_000), confidence: "high" }));
+  const result = (await callMcpTool({
+    mcpUrl: resolveMcpRpcUrl(options.endpoint),
+    token: options.token,
+    name: "batch_propose_context",
+    // A new key each run: a key made from the content would replay an old save when a file is changed back.
+    arguments: { idempotency_key: `cli:${randomUUID()}`, on_conflict: "replace_own", projects: [{ name: project, items: sent }] },
+  })) as { projects?: Array<{ items?: Array<{ status?: string; error_message?: string }> }> };
+  const outcomes = (result.projects ?? []).flatMap((entry) => entry.items ?? []);
+  if (outcomes.length !== sent.length) throw new Error("Knot did not confirm every item.");
+  const counts: SaveCounts = { saved: 0, waiting: 0, unclear: 0, errors: [] };
+  for (const { status, error_message } of outcomes) {
+    if (status === "approved") counts.saved++;
+    else if (status?.startsWith("pending")) counts.waiting++;
+    else if (status === "needs_clarification") counts.unclear++;
+    else counts.errors.push(error_message ?? `Knot returned "${status}".`);
+  }
+  return counts;
+}
+
+/** Prints the counts, and exits with code 1 when anything was not saved. */
+function reportSave({ saved, waiting, unclear, errors }: SaveCounts): void {
+  if (saved) console.log(`  ✔ Saved ${saved} to Knot.`);
+  if (waiting) console.log(`  ⚠ ${waiting} waiting for your review in Knot.`);
+  if (unclear) console.log(`  ⚠ ${unclear} not saved. They conflict with what Knot already has. Ask a connected AI to resolve them.`);
+  for (const message of errors) console.error(`  ✖ 1 not saved: ${message}`);
+  if (unclear || errors.length) process.exitCode = 1;
+}
+
 export async function runRoomWaitLoop(options: RoomWaitLoopOptions): Promise<RoomWaitOutcome> {
   const mcpUrl = resolveMcpRpcUrl(options.endpoint);
   const pollTimeoutSec = Math.max(1, Math.min(25, options.timeoutSeconds ?? 25));
@@ -670,6 +702,8 @@ const ROOM_CONTROL_ACTIONS = [
   "invite", "revoke_invite", "compile_conclusion", "mint_subagent_token", "revoke_subagent_token",
 ];
 
+const SINGLE_RECORD_SOURCES = new Set(["package.json", "pyproject.toml", "README.md", "git"]);
+
 export function createProgram(): Command {
   const program = new Command();
 
@@ -827,39 +861,20 @@ export function createProgram(): Command {
         return;
       }
 
-      console.log(`\n🚀 Pushing ${atoms.length} seed atoms to ${options.endpoint}...`);
+      if (atoms.length === 0) return;
+      const items = atoms.slice(0, 50).map((atom): SaveItem => ({
+        kind: atom.kind,
+        statement: atom.statement,
+        // One record per file, updated on the next seed. A rules file holds many rules, so each gets its own key.
+        subject_key: SINGLE_RECORD_SOURCES.has(atom.entity_hint)
+          ? `repo:${atom.entity_hint}`
+          : `repo:${atom.entity_hint}:${createHash("sha256").update(atom.statement).digest("hex").slice(0, 12)}`,
+      }));
+      console.log(`\n🚀 Sending ${items.length} of ${atoms.length} to ${options.endpoint}...`);
       try {
-        const res = await fetch(options.endpoint, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "tools/call",
-            params: {
-              name: "sync_context_snapshot",
-              arguments: {
-                entity_hint: path.basename(rootDir),
-                items: atoms.slice(0, 20).map((a) => ({
-                  kind: a.kind,
-                  statement: a.statement,
-                  confidence: "high",
-                })),
-              },
-            },
-          }),
-        });
-        if (!res.ok) {
-          console.error(`  ✖ Server returned HTTP ${res.status}`);
-          process.exitCode = 1;
-          return;
-        }
-        console.log(`  ✔ Successfully seeded ${Math.min(atoms.length, 20)} context atoms into Knot!`);
+        reportSave(await saveToProject({ endpoint: options.endpoint, token }, path.basename(rootDir), items));
       } catch (err) {
-        console.error(`  ✖ Failed to reach Knot endpoint: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`  ✖ Nothing was confirmed as saved: ${err instanceof Error ? err.message : String(err)}`);
         process.exitCode = 1;
       }
     });
@@ -875,9 +890,15 @@ export function createProgram(): Command {
       const rootDir = process.cwd();
       const token = resolveToken(options.token, rootDir);
       const targetPath = path.resolve(rootDir, options.rulesFile);
-      const remoteInvariants = token
-        ? await fetchRemoteInvariants(options.endpoint, token, path.basename(rootDir))
-        : [];
+      let remoteInvariants: string[] = [];
+      try {
+        if (token) remoteInvariants = await fetchRemoteInvariants(options.endpoint, token, path.basename(rootDir));
+      } catch (err) {
+        console.error(`\n✖ Could not read from Knot: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`  ${options.rulesFile} is unchanged. Run 'knot sync' again to retry.`);
+        process.exitCode = 1;
+        return;
+      }
       const repoAtoms = inspectRepository(rootDir)
         .filter((a) => a.kind === "constraint" || a.kind === "decision" || a.kind === "project_state")
         .slice(0, 8)
@@ -894,6 +915,7 @@ export function createProgram(): Command {
             ];
 
       console.log(`\n🔄 Syncing turn-0 invariants into ${options.rulesFile}...`);
+      const before = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, "utf8") : undefined;
       const result = injectRules({
         filePath: targetPath,
         invariants,
@@ -912,33 +934,15 @@ export function createProgram(): Command {
         }
         if (token) {
           try {
-            await fetch(options.endpoint, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${token}`,
-              },
-              body: JSON.stringify({
-                jsonrpc: "2.0",
-                id: Date.now(),
-                method: "tools/call",
-                params: {
-                  name: "sync_context_snapshot",
-                  arguments: {
-                    entity_hint: path.basename(rootDir),
-                    items: result.mutations.map((m) => ({
-                      kind: "decision",
-                      statement: m.newStatement,
-                      confidence: "high",
-                    })),
-                  },
-                },
-              }),
-              signal: AbortSignal.timeout(5000),
-            });
-            console.log(`  ✔ Pushed ${result.mutations.length} local supersession(s) back to Knot cloud.`);
-          } catch {
-            // Non-blocking if offline
+            const edits = result.mutations.map((m) => toEditedItem(m.newStatement));
+            reportSave(await saveToProject({ endpoint: options.endpoint, token }, path.basename(rootDir), edits));
+          } catch (err) {
+            // Put the file back, or the next sync would no longer see these edits.
+            if (before !== undefined) fs.writeFileSync(targetPath, before, "utf8");
+            console.error(`  ✖ Your edits were not sent: ${err instanceof Error ? err.message : String(err)}`);
+            console.error(`    ${options.rulesFile} is unchanged. Run 'knot sync' again to retry.`);
+            process.exitCode = 1;
+            return;
           }
         }
       }
@@ -1329,9 +1333,14 @@ export function createProgram(): Command {
       let lastDigest = "";
 
       const runSyncTick = async () => {
-        const remote = token
-          ? await fetchRemoteInvariants(options.endpoint, token, path.basename(rootDir))
-          : [];
+        let remote: string[] = [];
+        try {
+          if (token) remote = await fetchRemoteInvariants(options.endpoint, token, path.basename(rootDir));
+        } catch (err) {
+          console.error(`  ✖ Could not read from Knot, so ${options.rulesFile} is unchanged: ${err instanceof Error ? err.message : String(err)}`);
+          if (options.once) process.exitCode = 1;
+          return;
+        }
         const local = inspectRepository(rootDir)
           .filter((a) => a.kind === "constraint" || a.kind === "decision" || a.kind === "project_state")
           .slice(0, 8)

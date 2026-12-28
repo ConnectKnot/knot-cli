@@ -79,6 +79,8 @@ knot login [--domain <domain>] [--port <port>] [--no-browser] [--developer]
 ```
 Add `--developer` to use `knot app`.
 
+The sign-in link is always printed. Add `--no-browser` to open it yourself.
+
 ### `knot whoami`
 Displays your current Knot authentication status and checks connectivity to the Knot MCP gateway.
 ```bash
@@ -104,12 +106,14 @@ knot seed --dry-run
 # Push scrubbed context atoms to Knot cloud
 knot seed --push
 ```
+Seeding again updates the records for `package.json`, `pyproject.toml`, `README.md` and the git branch. The command exits with code 1 if anything was not saved.
 
 ### `knot sync`
 Syncs active Knot project invariants directly into `.cursorrules` or `.windsurfrules`. Preserves user-defined custom rules and idempotently updates Knot-managed blocks:
 ```bash
 knot sync [--rules-file .cursorrules] [--branch main]
 ```
+Edits you make inside the Knot block are saved to Knot. If Knot can't be reached or refuses, the file stays as it was and the command exits with code 1.
 
 ### `knot watch`
 Starts a lightweight local background daemon to poll for incoming agent handoffs and project invariant updates:
