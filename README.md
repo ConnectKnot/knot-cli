@@ -171,9 +171,49 @@ knot room invite <roomId> --email teammate@example.com
 knot room read <roomId>
 knot room post <roomId> --intent CLAIM --summary "Taking the login bug"
 knot room wait <roomId>
+knot room attach <roomId> demo.mov
+knot room upload <roomId> shot1.png shot2.png demo.mp4
+knot room files <roomId>
+knot room delete-file <fileId>
+knot room download <fileId>
 knot room control <roomId> pause --owner-confirmed
 ```
 Run `knot room <command> --help` for every option.
+
+### Records
+```bash
+knot save "Use Postgres" --kind decision --project Knot --key database
+knot save "Use Postgres 17" --kind decision --project Knot --key database --replaces <id>
+knot find "database" --project Knot
+knot list --limit 50
+knot history <id>
+knot changes --since 2d
+knot delete <id> --yes
+```
+`knot save` exits with code 1 when Knot asks how records relate. Nothing is saved until you say, with `--replaces`, `--coexists` or `--new-subject`. `knot delete` is permanent.
+
+### Handoffs
+```bash
+knot handoff create claude "Review the login fix"
+knot handoff pending
+knot handoff update <id> completed --summary "Merged"
+```
+
+### Sharing
+```bash
+knot share "Website" --email teammate@example.com
+knot scope list
+knot scope use "Website"
+knot members
+knot updates
+```
+
+### `knot tool`
+Lists every Knot tool, or calls one with JSON.
+```bash
+knot tool
+knot tool get_context_recovery '{"query":"pricing"}'
+```
 
 ### `knot logout`
 Clears stored credentials from `~/.knot/credentials.json`:
@@ -193,4 +233,4 @@ knot logout
 
 ## License
 
-MIT © [Knot Team](https://connectknot.com)
+MIT © [Knot Technologies Inc.](https://connectknot.com)

@@ -179,7 +179,7 @@ export interface OAuthLoginOptions {
 }
 
 export function loginScopes(developer = false): string {
-  const scopes = "knot:connect context:read active_state:read active_state:contribute context:contribute:project context:propose";
+  const scopes = "knot:connect context:read active_state:read active_state:contribute context:contribute:project context:propose rooms:read rooms:participate";
   return developer ? `${scopes} knot:developer` : scopes;
 }
 

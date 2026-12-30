@@ -63,6 +63,8 @@ test("version matches package.json", () => {
 test("developer access is requested only when asked for", () => {
   assert.ok(!loginScopes().includes("knot:developer"));
   assert.ok(loginScopes(true).split(" ").includes("knot:developer"));
+  assert.ok(loginScopes().split(" ").includes("rooms:read"));
+  assert.ok(loginScopes().split(" ").includes("rooms:participate"));
 });
 
 test("app create sends one request and writes the env file", async () => {

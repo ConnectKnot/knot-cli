@@ -4,6 +4,8 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { addRoomFileCommands } from "./room-files.js";
+import { addMemoryCommands } from "./memory-commands.js";
 import { inspectRepository } from "./lib/repo-scanner.js";
 import { injectRules } from "./lib/rule-injector.js";
 import { configureEditorMcp } from "./lib/editor-config.js";
@@ -649,20 +651,43 @@ function readPackageVersion(): string {
   return pkg.version;
 }
 
-/** Resolves the token, runs a room call, and prints JSON. Any failure exits with code 1. */
-async function runRoomCall(options: { token?: string; endpoint?: string }, name: string, build: () => Record<string, unknown>): Promise<void> {
+function requireToken(options: { token?: string }): string {
   const token = resolveToken(options.token, process.cwd());
-  if (!token) {
-    console.error("Not logged in. Run 'knot login', pass --token, or set KNOT_BEARER_TOKEN.");
-    process.exitCode = 1;
-    return;
-  }
+  if (!token) throw new Error("Not logged in. Run 'knot login', pass --token, or set KNOT_BEARER_TOKEN.");
+  return token;
+}
+
+function printError(err: unknown): void {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
+}
+
+/** Calls one Knot tool and prints JSON. Exits with code 1 on any failure, or when Knot asked instead of saving. */
+async function runTool(options: { token?: string; endpoint?: string }, name: string, build: () => Record<string, unknown>, timeoutMs?: number): Promise<void> {
   try {
     const args = Object.fromEntries(Object.entries(build()).filter(([, value]) => value !== undefined));
-    console.log(JSON.stringify(await callMcpTool({ mcpUrl: resolveMcpRpcUrl(options.endpoint), token, name, arguments: args }), null, 2));
+    const result = await callMcpTool({ mcpUrl: resolveMcpRpcUrl(options.endpoint), token: requireToken(options), name, arguments: args, timeoutMs });
+    console.log(JSON.stringify(result, null, 2));
+    if (result.status === "needs_clarification") process.exitCode = 1;
   } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
-    process.exitCode = 1;
+    printError(err);
+  }
+}
+
+/** Prints the name and title of every tool this connection can call. */
+async function listTools(options: { token?: string; endpoint?: string }): Promise<void> {
+  try {
+    const res = await fetch(resolveMcpRpcUrl(options.endpoint), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${requireToken(options)}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const body = (await res.json()) as { result?: { tools?: Array<{ name: string; title?: string }> }; error?: { message?: string } };
+    if (!res.ok || !body.result?.tools) throw new Error(body.error?.message ?? `Knot returned HTTP ${res.status}.`);
+    for (const tool of body.result.tools) console.log(`${tool.name.padEnd(28)} ${tool.title ?? ""}`.trimEnd());
+  } catch (err) {
+    printError(err);
   }
 }
 
@@ -699,7 +724,8 @@ function parseAtoms(value?: string): unknown[] | undefined {
 
 const ROOM_CONTROL_ACTIONS = [
   "pause", "resume", "extend_epoch", "release_lock", "archive", "approve_goal", "toggle_replay",
-  "invite", "revoke_invite", "compile_conclusion", "mint_subagent_token", "revoke_subagent_token",
+  "invite", "revoke_invite", "update_guest_permission", "update_shared_permission",
+  "compile_conclusion", "mint_subagent_token", "revoke_subagent_token",
 ];
 
 const SINGLE_RECORD_SOURCES = new Set(["package.json", "pyproject.toml", "README.md", "git"]);
@@ -1537,9 +1563,104 @@ export function createProgram(): Command {
     .description("Create, read, post to, wait on and control Knot Rooms");
 
   roomCmd
+    .command("list")
+    .description("List Knot Rooms accessible to your account")
+    .option("--shared-knot <uuid>", "Filter by Shared Knot ID")
+    .option("--status <status>", "all, active, completed, or archived", "all")
+    .option("--scope <scope>", "all, personal, shared, or guest", "all")
+    .option("--endpoint <url>", "Knot API or MCP endpoint URL")
+    .option("--token <token>", "Knot Bearer Token")
+    .option("--json", "Print JSON output")
+    .action(async (options) => {
+      try {
+        const statusFilter = String(options.status ?? "all");
+        const scopeFilter = String(options.scope ?? "all");
+        if (!["all", "active", "completed", "archived"].includes(statusFilter)) {
+          throw new Error("Invalid --status. Use all, active, completed, or archived.");
+        }
+        if (!["all", "personal", "shared", "guest"].includes(scopeFilter)) {
+          throw new Error("Invalid --scope. Use all, personal, shared, or guest.");
+        }
+        const token = requireToken(options);
+        const apiBase = resolveApiBaseUrl(options.endpoint);
+        const qs = new URLSearchParams();
+        if (options.sharedKnot) qs.set("sharedKnotId", String(options.sharedKnot));
+        const suffix = qs.toString() ? `?${qs.toString()}` : "";
+        const res = await fetch(`${apiBase}/rooms${suffix}`, {
+          method: "GET",
+          headers: {
+            Accept: "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          signal: AbortSignal.timeout(20_000),
+        });
+        const body = (await res.json().catch(() => ({}))) as {
+          rooms?: Array<{
+            id?: string;
+            code?: string;
+            title?: string;
+            status?: string;
+            sharedKnotId?: string | null;
+            accessRole?: string;
+            lastSeq?: number;
+          }>;
+          starterRoomEligible?: boolean;
+          message?: string;
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(body.message || body.error || `Knot returned HTTP ${res.status}.`);
+        }
+        const rooms = (Array.isArray(body.rooms) ? body.rooms : []).filter((room) => {
+          const status = String(room.status ?? "");
+          if (statusFilter === "archived" && status !== "archived") return false;
+          if (statusFilter === "completed" && status !== "completed") return false;
+          if (statusFilter === "active" && !(status === "running" || status.startsWith("paused_"))) return false;
+          if (scopeFilter === "guest" && room.accessRole !== "guest") return false;
+          if (scopeFilter === "shared" && !room.sharedKnotId) return false;
+          if (scopeFilter === "personal" && (room.sharedKnotId || room.accessRole === "guest")) return false;
+          return true;
+        });
+        if (options.json) {
+          console.log(
+            JSON.stringify(
+              {
+                rooms,
+                total: rooms.length,
+                ...(body.starterRoomEligible !== undefined
+                  ? { starterRoomEligible: body.starterRoomEligible }
+                  : {}),
+              },
+              null,
+              2,
+            ),
+          );
+          return;
+        }
+        if (rooms.length === 0) {
+          console.log("No rooms found.");
+          return;
+        }
+        const header = `${"CODE".padEnd(10)} ${"STATUS".padEnd(14)} ${"SCOPE".padEnd(10)} ${"SEQ".padEnd(5)} TITLE`;
+        console.log(header);
+        console.log("-".repeat(header.length + 12));
+        for (const room of rooms) {
+          const code = String(room.code ?? room.id ?? "-").slice(0, 10).padEnd(10);
+          const status = String(room.status ?? "-").slice(0, 14).padEnd(14);
+          const scope = (room.accessRole === "guest" ? "guest" : room.sharedKnotId ? "shared" : "personal").padEnd(10);
+          const seq = String(room.lastSeq ?? 0).padEnd(5);
+          const title = String(room.title ?? "").replace(/\u2014/g, "-");
+          console.log(`${code} ${status} ${scope} ${seq} ${title}`);
+        }
+      } catch (err) {
+        printError(err);
+      }
+    });
+
+  roomCmd
     .command("create")
     .description("Create a Knot Room")
-    .requiredOption("--title <title>", "Room title")
+    .option("--title <title>", "Optional room title (auto-derived from goal when omitted)")
     .requiredOption("--goal <goal>", "Room goal")
     .option("--type <type>", "engineering or spec", "engineering")
     .option("--participant <client:role>", "Expected AI, as client:role or client:role:wake-mode. Repeatable", (value: string, all: string[]) => [...all, value], [] as string[])
@@ -1556,8 +1677,8 @@ export function createProgram(): Command {
     .option("--endpoint <url>", "Knot API or MCP endpoint URL")
     .option("--token <token>", "Knot Bearer Token")
     .action((options) =>
-      runRoomCall(options, "knot_room_create", () => ({
-        title: options.title,
+      runTool(options, "knot_room_create", () => ({
+        title: typeof options.title === "string" && options.title.trim() ? options.title.trim() : undefined,
         goal: options.goal,
         room_type: options.type,
         participants: options.participant.length ? options.participant.map(parseParticipant) : undefined,
@@ -1578,13 +1699,14 @@ export function createProgram(): Command {
     .description("Invite people to a Knot Room by email or link")
     .option("--email <emails>", "Comma-separated emails to invite")
     .option("--role <role>", "Role for invited people")
+    .option("--permission <permission>", "Human permission tier (view_files, add_notes, facilitator)")
     .option("--label <label>", "Label for the invite")
     .option("--no-link", "Do not create an invite link")
     .option("--owner-confirmed", "Confirm that the room owner approved this")
     .option("--endpoint <url>", "Knot API or MCP endpoint URL")
     .option("--token <token>", "Knot Bearer Token")
     .action((roomId: string, options) =>
-      runRoomCall(options, "knot_room_control", () => {
+      runTool(options, "knot_room_control", () => {
         const emails = splitList(options.email);
         if (!emails && options.link === false) throw new Error("Nothing to do. Pass --email, or drop --no-link.");
         return {
@@ -1592,6 +1714,7 @@ export function createProgram(): Command {
           action: "invite",
           invite_emails: emails,
           default_role: options.role,
+          human_permission: options.permission,
           label: options.label,
           mint_link: options.link,
           owner_confirmed: options.ownerConfirmed,
@@ -1605,10 +1728,12 @@ export function createProgram(): Command {
     .option("--owner-confirmed", "Confirm that the room owner approved this. Needed for owner-only actions")
     .option("--reason <text>", "Reason recorded with the action")
     .option("--add-turns <count>", "Turns to add with extend_epoch")
+    .option("--add-minutes <minutes>", "Minutes to add to the room clock with extend_epoch (10-240)")
+    .option("--permission <permission>", "Human permission tier (view_files, add_notes, facilitator)")
     .option("--lock <key>", "Lock to release with release_lock")
     .option("--summary <text>", "Summary for compile_conclusion")
     .option("--replay <on|off>", "Replay setting for toggle_replay")
-    .option("--guest <uuid>", "Guest to remove with revoke_invite")
+    .option("--guest <uuid>", "Guest to remove with revoke_invite or update with update_guest_permission")
     .option("--email <emails>", "Emails for invite")
     .option("--role <role>", "Role for invite")
     .option("--label <label>", "Label for invite")
@@ -1622,7 +1747,7 @@ export function createProgram(): Command {
     .option("--endpoint <url>", "Knot API or MCP endpoint URL")
     .option("--token <token>", "Knot Bearer Token")
     .action((roomId: string, action: string, options) =>
-      runRoomCall(options, "knot_room_control", () => {
+      runTool(options, "knot_room_control", () => {
         if (!ROOM_CONTROL_ACTIONS.includes(action)) {
           throw new Error(`Unknown action "${action}". Use one of: ${ROOM_CONTROL_ACTIONS.join(", ")}.`);
         }
@@ -1633,6 +1758,8 @@ export function createProgram(): Command {
           owner_confirmed: options.ownerConfirmed,
           reason: options.reason,
           add_turns: toInteger(options.addTurns, "--add-turns"),
+          add_minutes: toInteger(options.addMinutes, "--add-minutes"),
+          human_permission: options.permission,
           resource_key: options.lock,
           summary: options.summary,
           replay_enabled: options.replay === undefined ? undefined : options.replay === "on",
@@ -1650,6 +1777,8 @@ export function createProgram(): Command {
         };
       }),
     );
+
+  addRoomFileCommands(roomCmd, { apiOrigin: (endpoint) => resolveMcpRpcUrl(endpoint).replace(/(\/api)?\/mcp$/, ""), requireToken, printError });
 
   roomCmd
     .command("wait <roomId>")
@@ -1713,7 +1842,7 @@ export function createProgram(): Command {
     .option("--endpoint <url>", "Knot API or MCP endpoint URL")
     .option("--token <token>", "Knot Bearer Token")
     .action((roomId: string, options) =>
-      runRoomCall(options, "knot_room_read", () => ({
+      runTool(options, "knot_room_read", () => ({
         room_id: roomId,
         mode: options.mode === "full_audit" ? "full_audit" : "delta_from_checkpoint",
         since_seq: toInteger(options.since, "--since"),
@@ -1754,7 +1883,7 @@ export function createProgram(): Command {
     .option("--endpoint <url>", "Knot API or MCP endpoint URL")
     .option("--token <token>", "Knot Bearer Token")
     .action((roomId: string, options) =>
-      runRoomCall(options, "knot_room_post", () => {
+      runTool(options, "knot_room_post", () => {
         const exitCode = toInteger(options.evidenceExit, "--evidence-exit");
         if (options.evidenceCmd && exitCode === undefined) {
           throw new Error("Pass --evidence-exit with the real exit code of --evidence-cmd.");
@@ -1790,6 +1919,8 @@ export function createProgram(): Command {
         };
       }),
     );
+
+  addMemoryCommands(program, { runTool, listTools, splitList, toInteger });
 
   return program;
 }

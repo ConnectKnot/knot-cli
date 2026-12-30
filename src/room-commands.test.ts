@@ -66,8 +66,8 @@ test("room create maps every option", async () => {
 });
 
 test("room create leaves unset options to the server", async () => {
-  const res = await runCli(["room", "create", "--title", "T", "--goal", "G"], ok);
-  assert.deepEqual(res.calls[0]?.arguments, { title: "T", goal: "G", room_type: "engineering" });
+  const res = await runCli(["room", "create", "--goal", "G"], ok);
+  assert.deepEqual(res.calls[0]?.arguments, { goal: "G", room_type: "engineering" });
 });
 
 test("room invite and control map their options", async () => {
@@ -136,4 +136,170 @@ test("room wait wakes a named subagent and ignores messages for others", async (
   assert.equal((await run(["@qa"])).outcome, "woken");
   assert.equal((await run(["cursor:qa"])).outcome, "timeout_continue");
   assert.ok(args.every((a) => a.subagent_slug === "qa"));
+});
+
+test("room list calls GET /api/rooms with filters and prints table or JSON", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "knot-room-list-"));
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    res.setHeader("Content-Type", "application/json");
+    res.end(
+      JSON.stringify({
+        rooms: [
+          { id: "r1", code: "RM-1", title: "Personal active", status: "running", sharedKnotId: null, accessRole: "owner", lastSeq: 2 },
+          { id: "r2", code: "RM-2", title: "Shared done", status: "completed", sharedKnotId: "11111111-1111-4111-8111-111111111111", accessRole: "shared_member", lastSeq: 5 },
+          { id: "r3", code: "RM-3", title: "Archived room", status: "archived", sharedKnotId: null, accessRole: "owner", lastSeq: 1 },
+        ],
+        total: 3,
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
+  const runList = (args: string[]) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        [bin, "room", "list", ...args, "--token", "test-token", "--endpoint", endpoint],
+        { cwd, env: { ...process.env, HOME: cwd, USERPROFILE: cwd } },
+        (err, stdout, stderr) => resolve({ code: err ? Number(err.code) : 0, stdout, stderr }),
+      );
+    });
+  try {
+    const tableRes = await runList(["--status", "active", "--scope", "personal"]);
+    assert.equal(tableRes.code, 0, tableRes.stderr);
+    assert.ok(tableRes.stdout.includes("RM-1"));
+    assert.ok(!tableRes.stdout.includes("RM-2"));
+    assert.equal(tableRes.stdout.includes("\u2014"), false);
+
+    const jsonRes = await runList(["--shared-knot", "11111111-1111-4111-8111-111111111111", "--status", "completed", "--scope", "shared", "--json"]);
+    assert.equal(jsonRes.code, 0, jsonRes.stderr);
+    assert.deepEqual(JSON.parse(jsonRes.stdout).rooms.map((r: { id: string }) => r.id), ["r2"]);
+    assert.equal(requests[1], "GET /api/rooms?sharedKnotId=11111111-1111-4111-8111-111111111111");
+
+    const archivedRes = await runList(["--status", "archived", "--json"]);
+    assert.equal(archivedRes.code, 0, archivedRes.stderr);
+    assert.deepEqual(JSON.parse(archivedRes.stdout).rooms.map((r: { id: string }) => r.id), ["r3"]);
+
+    const badRes = await runList(["--status", "invalid"]);
+    assert.equal(badRes.code, 1);
+    assert.match(badRes.stderr, /Invalid --status/);
+    assert.equal(requests.length, 3);
+  } finally {
+    server.close();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("room attach, upload alias batch, files, delete-file, and download work over REST", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "knot-room-files-"));
+  const p1 = path.join(cwd, "a.png");
+  const p2 = path.join(cwd, "b.png");
+  const bytes = Buffer.from("sample-png");
+  fs.writeFileSync(p1, bytes);
+  fs.writeFileSync(p2, bytes);
+  const requests: string[] = [];
+  let seq = 0;
+  let port = 0;
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? "";
+    requests.push(`${req.method} ${url}`);
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      if (url === "/api/rooms/r1/files") {
+        seq += 1;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          file_id: `f${seq}`,
+          upload: { url: `http://127.0.0.1:${port}/put/f${seq}`, headers: { "content-type": "image/png" } },
+        }));
+        return;
+      }
+      if (url.startsWith("/put/")) {
+        assert.equal(req.headers.authorization, undefined);
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      if (url.endsWith("/complete")) {
+        const id = url.split("/")[3]!;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ file: { id, name: `${id}.png`, mimeType: "image/png", sizeBytes: bytes.length } }));
+        return;
+      }
+      if (url.startsWith("/api/rooms/r1?")) {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ room: { id: "r1", files: [{ id: "f1" }, { id: "f2" }], filesTotal: 2 } }));
+        return;
+      }
+      if (url === "/api/room-files/f1/delete") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ deleted: true }));
+        return;
+      }
+      if (url === "/api/room-files/f1/link") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          file_id: "f1", name: "a.png", mime_type: "image/png", size_bytes: bytes.length,
+          url: `http://127.0.0.1:${port}/get/f1`,
+        }));
+        return;
+      }
+      if (url === "/get/f1") {
+        assert.equal(req.headers.authorization, undefined);
+        res.setHeader("Content-Type", "image/png");
+        res.end(bytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  port = (server.address() as AddressInfo).port;
+  const endpoint = `http://127.0.0.1:${port}/api`;
+  const runCmd = (args: string[]) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        [bin, "room", ...args, "--token", "test-token", "--endpoint", endpoint],
+        { cwd, env: { ...process.env, HOME: cwd, USERPROFILE: cwd } },
+        (err, stdout, stderr) => resolve({ code: err ? Number(err.code) : 0, stdout, stderr }),
+      );
+    });
+  try {
+    const single = await runCmd(["attach", "r1", p1]);
+    assert.equal(single.code, 0, single.stderr);
+    assert.equal(JSON.parse(single.stdout).id, "f1");
+
+    const batch = await runCmd(["upload", "r1", p1, p2]);
+    assert.equal(batch.code, 0, batch.stderr);
+    const batchJson = JSON.parse(batch.stdout);
+    assert.equal(batchJson.uploaded, 2);
+    assert.equal(batchJson.files.length, 2);
+
+    const listed = await runCmd(["files", "r1"]);
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.equal(JSON.parse(listed.stdout).total, 2);
+
+    const deleted = await runCmd(["delete-file", "f1"]);
+    assert.equal(deleted.code, 0, deleted.stderr);
+    assert.deepEqual(JSON.parse(deleted.stdout), { file_id: "f1", deleted: true });
+
+    const outPath = path.join(cwd, "saved.png");
+    const dl = await runCmd(["download", "f1", "--out", outPath]);
+    assert.equal(dl.code, 0, dl.stderr);
+    assert.deepEqual(fs.readFileSync(outPath), bytes);
+
+    // Missing file fails before sending any request
+    const before = requests.length;
+    const missing = await runCmd(["upload", "r1", p1, path.join(cwd, "missing.png")]);
+    assert.equal(missing.code, 1);
+    assert.equal(requests.length, before);
+  } finally {
+    server.close();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
 });
